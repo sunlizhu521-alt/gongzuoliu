@@ -1,3 +1,6 @@
+import { basename } from 'node:path';
+import { REQUIRED_FIELDS } from './contract-input.mjs';
+
 const TEXT_FIELDS = ['标题', '客户/供应商', '合计金额', '合同详情'];
 const LOOKUP_FIELDS = ['我司合同签订主体', '办公地点', '币种', '印章名称', '关联采购备货流程', '相关流程'];
 const FIELD_ORDER = [
@@ -32,7 +35,8 @@ async function assertContractPage(page, oaUrl) {
 }
 
 function fieldCell(page, name) {
-  return visible(page.locator('td').filter({ hasText: exactText(name) })
+  return visible(page.locator('td:not(:has(input, textarea, button, [role="combobox"]))')
+    .filter({ hasText: exactText(name) })
     .locator('xpath=following-sibling::td[1]'));
 }
 
@@ -134,6 +138,67 @@ export async function fillContractReview(page, { oaUrl, fields }) {
     }
   }
   return { filled, manual };
+}
+
+function attachmentLink(page, filePath) {
+  return visible(fieldCell(page, '附件').locator('a').filter({ hasText: exactText(basename(filePath)) }));
+}
+
+export async function uploadContractAttachments(page, { oaUrl, attachments }) {
+  const manual = [];
+  for (const filePath of attachments) {
+    await assertContractPage(page, oaUrl);
+    const link = attachmentLink(page, filePath);
+    if (await link.count() === 1) {
+      manual.push(`已存在同名附件「${basename(filePath)}」，请核对文件内容。`);
+      continue;
+    }
+    try {
+      const upload = visible(fieldCell(page, '附件').getByRole('button', { name: /上传附件/ }));
+      const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser', { timeout: TIMEOUT }),
+        upload.click({ timeout: TIMEOUT }),
+      ]);
+      await chooser.setFiles(filePath);
+      await link.waitFor({ timeout: 30000 });
+    } catch {
+      manual.push(`请在 OA 核对或上传附件「${basename(filePath)}」。`);
+    }
+  }
+  return manual;
+}
+
+export async function checkDraftReady(page, { oaUrl, fields, attachments }) {
+  await assertContractPage(page, oaUrl);
+  const missing = [];
+  for (const name of REQUIRED_FIELDS) {
+    if (await visible(fieldCell(page, name).locator('a').filter({ hasText: exactText(fields[name]) })).count() !== 1) {
+      missing.push(name);
+    }
+  }
+  for (const name of ['采购合同账期', '有账期', '预付款比例', '是否是内部交易合同']) {
+    const cell = fieldCell(page, name);
+    if (fields[name] && await cell.count() === 1 &&
+        await visible(cell.locator('.ant-select-selection-selected-value')
+          .filter({ hasText: exactText(fields[name]) })).count() !== 1) {
+      missing.push(name);
+    }
+  }
+  const marked = await page.locator('td.etype_2:visible').evaluateAll(labels => labels.flatMap(label => {
+    const cell = label.nextElementSibling;
+    if (!cell?.getClientRects().length) return [];
+    const controls = [...cell.querySelectorAll('input:not([type="button"]), textarea, select')];
+    const markedRequired = /(^|\s)\*(\s|$)/.test(cell.innerText) ||
+      cell.querySelector('[required], [aria-required="true"]');
+    const hasValue = controls.some(control => control.type !== 'file' && control.value.trim()) ||
+      [...cell.querySelectorAll('a, .ant-select-selection-selected-value')].some(option =>
+        option.getClientRects().length > 0 && option.innerText.trim());
+    return markedRequired && !hasValue ? [label.innerText.trim()] : [];
+  }));
+  for (const filePath of attachments) {
+    if (await attachmentLink(page, filePath).count() !== 1) missing.push(`附件 ${basename(filePath)}`);
+  }
+  return [...new Set([...missing, ...marked])];
 }
 
 function draftRequestId(candidate, origin) {

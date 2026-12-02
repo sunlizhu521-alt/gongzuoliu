@@ -1,7 +1,6 @@
 import { createInterface } from 'node:readline/promises';
-import { basename } from 'node:path';
 import { stdin, stdout } from 'node:process';
-import { fillContractReview, isContractReviewUrl, saveContractReview } from './contract-form.mjs';
+import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { readContractInput } from './contract-input.mjs';
 
 async function run() {
@@ -26,7 +25,7 @@ async function run() {
     const home = await context.newPage();
     await home.goto(input.oaUrl, { waitUntil: 'domcontentloaded' });
     console.log('请在浏览器中使用本人账号登录，打开「新建流程 → 合同评审流程」。');
-    await terminal.question('确认只打开了一张空白合同评审表单后，按回车开始填表。');
+    await terminal.question('只打开一张空白合同评审表单后按回车。程序将填写、上传配置的附件，并在必填项齐全后保存草稿。');
 
     const forms = [];
     for (const page of context.pages()) {
@@ -41,9 +40,19 @@ async function run() {
     const { filled, manual } = await fillContractReview(form, input);
     console.log(`已匹配或填写 ${filled.length} 项。`);
     for (const { name, reason } of manual) console.log(`请核对 ${name} · ${reason}`);
-    for (const attachment of input.attachments) console.log(`请在 OA 上传附件 ${basename(attachment)}`);
-    const confirmation = await terminal.question('请在 OA 补齐待核对的字段和附件。输入「保存」后按回车，程序将保存草稿。');
-    if (confirmation.trim() === '保存') {
+    const attachmentIssues = await uploadContractAttachments(form, input);
+    for (const issue of attachmentIssues) console.log(issue);
+
+    let missing = await checkDraftReady(form, input);
+    if (attachmentIssues.length || missing.length) {
+      if (missing.length) console.log(`尚待补齐 ${missing.join('、')}`);
+      await terminal.question('如有待处理项目，请在 OA 补齐后按回车，程序将复查必填项。');
+      missing = await checkDraftReady(form, input);
+    }
+
+    if (missing.length) {
+      console.log(`草稿尚待处理 ${missing.join('、')}。请在 OA 补齐后保存。`);
+    } else {
       try {
         const requestId = await saveContractReview(form, input.oaUrl);
         console.log(`已保存 OA 草稿，流程记录 ID ${requestId}。请复核草稿后在 OA 手动提交。`);

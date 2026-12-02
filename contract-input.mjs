@@ -7,7 +7,7 @@ const FIELD_NAMES = new Set([
   '合同类型', '合同性质', '账期', '采购合同账期', '无账期', '有账期', '预付款比例',
   '币种', '是否是内部交易合同', '合计金额', '合同详情', '相关流程', '印章名称',
 ]);
-const REQUIRED_FIELDS = ['我司合同签订主体', '币种', '印章名称'];
+export const REQUIRED_FIELDS = ['我司合同签订主体', '币种', '印章名称'];
 const INPUT_KEYS = new Set(['oaUrl', 'fields', 'attachments']);
 const MAX_ATTACHMENT_BYTES = 800 * 1024 * 1024;
 
@@ -50,6 +50,14 @@ function normalizeFields(values) {
 
   const missing = REQUIRED_FIELDS.filter((name) => !fields[name]);
   if (missing.length) throw new Error(`请填写 OA 必填字段：${missing.join('、')}。`);
+  if (fields.采购合同账期 === '有账期' && !fields.有账期) {
+    throw new Error('采购合同选择「有账期」时，请根据合同付款条款填写「有账期」的 OA 档位。');
+  }
+  if (fields.有账期 && fields.采购合同账期 !== '有账期') {
+    throw new Error('填写「有账期」档位时，请在「采购合同账期」同时选择「有账期」。');
+  }
+  fields.预付款比例 ??= '预付款0%（货到付款）';
+  fields.是否是内部交易合同 ??= '否';
   return fields;
 }
 
@@ -58,6 +66,7 @@ async function resolveAttachments(values, inputDirectory) {
 
   const paths = [];
   const seen = new Set();
+  const names = new Set();
   for (const value of values) {
     if (typeof value !== 'string' || !value.trim()) throw new Error('附件路径必须是非空字符串。');
 
@@ -75,8 +84,11 @@ async function resolveAttachments(values, inputDirectory) {
     if (!info.isFile()) throw new Error(`附件「${label}」必须是普通文件。`);
     if (info.size > MAX_ATTACHMENT_BYTES) throw new Error(`附件「${label}」超过 800 MiB。`);
     if (seen.has(canonicalPath)) throw new Error(`附件「${label}」重复。`);
+    const nameKey = label.normalize('NFC').toLowerCase();
+    if (names.has(nameKey)) throw new Error(`有多个名为「${label}」的附件，请使用不同文件名。`);
 
     seen.add(canonicalPath);
+    names.add(nameKey);
     paths.push(filePath);
   }
   return paths;
