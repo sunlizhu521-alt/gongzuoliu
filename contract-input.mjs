@@ -94,6 +94,18 @@ async function resolveAttachments(values, inputDirectory) {
   return paths;
 }
 
+export async function validateContractInput(input, inputDirectory) {
+  if (!isRecord(input)) throw new Error('申请数据的顶层必须是 JSON 对象。');
+  for (const key of Object.keys(input)) {
+    if (!INPUT_KEYS.has(key)) throw new Error(`不支持的申请数据属性「${key}」。`);
+  }
+
+  const oaUrl = parseOaUrl(input.oaUrl);
+  const fields = normalizeFields(input.fields);
+  const attachments = await resolveAttachments(input.attachments === undefined ? [] : input.attachments, inputDirectory);
+  return { oaUrl, fields, attachments };
+}
+
 export async function readContractInput(filePath) {
   const inputPath = resolve(filePath);
   let source;
@@ -109,13 +121,5 @@ export async function readContractInput(filePath) {
   } catch {
     throw new Error('申请数据文件不是有效的 JSON，请检查引号、逗号和括号。');
   }
-  if (!isRecord(input)) throw new Error('申请数据文件的顶层必须是 JSON 对象。');
-  for (const key of Object.keys(input)) {
-    if (!INPUT_KEYS.has(key)) throw new Error(`不支持的申请数据属性「${key}」。`);
-  }
-
-  const oaUrl = parseOaUrl(input.oaUrl);
-  const fields = normalizeFields(input.fields);
-  const attachments = await resolveAttachments(input.attachments === undefined ? [] : input.attachments, dirname(inputPath));
-  return { oaUrl, fields, attachments };
+  return validateContractInput(input, dirname(inputPath));
 }

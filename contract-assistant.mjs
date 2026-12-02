@@ -1,0 +1,247 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, extname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { chromium } from 'playwright';
+import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
+import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
+import { validateContractInput } from './contract-input.mjs';
+
+const source = dirname(fileURLToPath(import.meta.url));
+async function readBody(request, limit) {
+  const limitMessage = limit === MAX_CONTRACT_BYTES ? '合同文件最大支持 24 MiB。' : '申请资料超过大小上限。';
+  if (Number(request.headers['content-length']) > limit) throw new Error(limitMessage);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > limit) throw new Error(limitMessage);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sendJson(response, status, body) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(body));
+}
+
+function uploadName(request) {
+  let name;
+  try {
+    name = decodeURIComponent(request.headers['x-file-name'] ?? '');
+  } catch {
+    throw new Error('文件名无法识别。');
+  }
+  if (!['.docx', '.xlsx'].includes(extname(name).toLowerCase()) || /[<>:"/\\|?*\u0000-\u001f]/.test(name)) {
+    throw new Error('请选择文件名有效的 Word（.docx）或 Excel（.xlsx）合同。');
+  }
+  return name;
+}
+
+async function openReviewForm(context, oaUrl) {
+  const origin = new URL(oaUrl).origin;
+  const destination = new URL('/wui/index.html#/main/workflow/add?menuIds=1,12&menuPathIds=1,12', origin);
+  const catalog = await context.newPage();
+  await catalog.bringToFront();
+  await catalog.goto(destination.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+  const reviewLink = catalog.getByText('合同评审流程', { exact: true }).filter({ visible: true });
+  await reviewLink.first().waitFor({ timeout: 180000 }).catch(() => {
+    throw new Error('没有看到「合同评审流程」。请确认已登录公司 OA 并有发起该流程的权限。');
+  });
+  if (new URL(catalog.url()).origin !== origin || await reviewLink.count() !== 1) {
+    throw new Error('当前页面没有唯一的合同评审入口，请核对 OA 地址和账号权限。');
+  }
+
+  const [form] = await Promise.all([
+    catalog.waitForEvent('popup', { timeout: 12000 }),
+    reviewLink.click({ timeout: 8000 }),
+  ]);
+  await form.waitForURL(url => isContractReviewUrl(url.href, oaUrl), { timeout: 15000 });
+  await form.getByRole('button', { name: /^保\s*存$/ }).waitFor({ timeout: 15000 });
+  await form.bringToFront();
+  return form;
+}
+
+export async function serveAssistant(context, settingsPath = join(source, 'local', 'assistant-settings.json')) {
+  const files = new Map(await Promise.all([
+    ['/', 'assistant.html', 'text/html; charset=utf-8'],
+    ['/assistant.js', 'assistant.js', 'text/javascript; charset=utf-8'],
+  ].map(async ([route, name, type]) => [route, { body: await readFile(join(source, name)), type }])));
+  const token = randomBytes(24).toString('base64url');
+  const workDirectory = await mkdtemp(join(tmpdir(), 'oa-contract-assistant-'));
+  const preferences = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
+  let status = { oaUrl: typeof preferences?.oaUrl === 'string' ? preferences.oaUrl : '', state: 'idle', message: '' };
+  let form;
+  let input;
+  let attachment;
+  let importing = false;
+  let origin;
+
+  function setStatus(state, message, extra = {}) {
+    status = { oaUrl: status.oaUrl, state, message, ...extra };
+  }
+
+  async function saveWhenReady(warnings = []) {
+    const missing = await checkDraftReady(form, input);
+    if (missing.length || warnings.length) {
+      const message = [...warnings, ...(missing.length ? [`请在 OA 补齐 ${missing.join('、')}`] : [])].join('。');
+      setStatus('needs-input', message);
+      await form.bringToFront();
+      return;
+    }
+
+    const requestId = await saveContractReview(form, input.oaUrl);
+    attachment = undefined;
+    setStatus('saved', `草稿 ${requestId} 已保存。请在 OA 复核后提交。`, { requestId });
+  }
+
+  async function run() {
+    form = await openReviewForm(context, input.oaUrl);
+    setStatus('running', '正在填写合同评审表单和上传附件。');
+    const { manual } = await fillContractReview(form, input);
+    const uploads = await uploadContractAttachments(form, input);
+    const issues = manual.map(({ name, reason }) => `${name}：${reason}`);
+    await saveWhenReady([...issues, ...uploads]);
+  }
+
+  function fail(error) {
+    const message = error.message.split('\n')[0];
+    setStatus('error', message.includes('Timeout') ? 'OA 页面未响应。请检查已打开的页面和草稿列表后再试。' : message);
+  }
+
+  async function handle(request, response) {
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    if (request.headers.host !== new URL(origin).host) return sendJson(response, 403, { error: '请从本机工作流窗口操作。' });
+
+    const asset = request.method === 'GET' ? files.get(request.url) : undefined;
+    if (asset) {
+      response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+      response.writeHead(200, { 'Content-Type': asset.type });
+      return response.end(asset.body);
+    }
+
+    if (request.headers['x-workflow-token'] !== token || (request.headers.origin && request.headers.origin !== origin)) {
+      return sendJson(response, 403, { error: '请从本机工作流窗口操作。' });
+    }
+    if (request.method === 'GET' && request.url === '/api/state') return sendJson(response, 200, status);
+    if (request.method !== 'POST') return sendJson(response, 404, { error: '操作不存在。' });
+
+    if (request.url === '/api/import') {
+      if (importing || status.state === 'running' || status.state === 'needs-input') {
+        return sendJson(response, 409, { error: '请先处理当前合同。' });
+      }
+      importing = true;
+      const prior = attachment;
+      attachment = undefined;
+      try {
+        if (prior) await rm(dirname(prior), { recursive: true, force: true });
+        const name = uploadName(request);
+        const bytes = await readBody(request, MAX_CONTRACT_BYTES);
+        const report = await readPurchaseContract(name, bytes);
+        const directory = await mkdtemp(join(workDirectory, 'contract-'));
+        const file = join(directory, name);
+        await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
+        attachment = file;
+        setStatus('idle', '核对资料后即可填写并保存草稿。');
+        return sendJson(response, 200, report);
+      } finally {
+        importing = false;
+      }
+    }
+
+    if (request.url === '/api/run') {
+      if (importing || status.state !== 'idle' || !attachment) return sendJson(response, 409, { error: '请先选择本次要处理的合同。' });
+      setStatus('running', '正在检查申请资料。');
+      try {
+        const data = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
+        input = await validateContractInput({ oaUrl: data.oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
+        const { fields } = input;
+        if (!fields.标题 && fields['客户/供应商']) {
+          fields.标题 = ['合同评审流程', fields['客户/供应商'], fields.合计金额, fields.币种].filter(Boolean).join(' ');
+        }
+        status.oaUrl = input.oaUrl;
+        await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
+          writeFile(settingsPath, JSON.stringify({ oaUrl: input.oaUrl }, null, 2), { mode: 0o600 })).catch(() => {});
+      } catch (error) {
+        setStatus('idle', '请核对表单资料。');
+        throw error;
+      }
+      setStatus('running', '正在打开 OA。出现登录页时，请在该页使用本人账号登录。');
+      void run().catch(fail);
+      return sendJson(response, 200, status);
+    }
+
+    if (request.url === '/api/resume') {
+      if (status.state !== 'needs-input') return sendJson(response, 409, { error: '当前没有需要复查的合同。' });
+      setStatus('running', '正在重新检查必填项和附件。');
+      void saveWhenReady().catch(fail);
+      return sendJson(response, 200, status);
+    }
+    return sendJson(response, 404, { error: '操作不存在。' });
+  }
+
+  const server = createServer((request, response) => {
+    void handle(request, response).catch(error => {
+      if (!response.headersSent) sendJson(response, 400, { error: error.message.split('\n')[0] });
+      else response.end();
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  origin = `http://127.0.0.1:${server.address().port}`;
+  return {
+    url: `${origin}/#${token}`,
+    async close() {
+      await new Promise(resolve => server.close(resolve));
+      await rm(workDirectory, { recursive: true, force: true });
+    },
+  };
+}
+
+async function launchBrowser() {
+  for (const channel of ['chrome', 'msedge', undefined]) {
+    try {
+      return await chromium.launch({ channel, headless: false });
+    } catch {
+      // Try the next local browser first.
+    }
+  }
+  console.log('首次启动，正在安装工作流浏览器。');
+  const cli = join(dirname(fileURLToPath(import.meta.resolve('playwright'))), 'cli.js');
+  const installer = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
+  const [code] = await once(installer, 'exit');
+  if (code !== 0) throw new Error('浏览器安装未完成。请检查网络，或安装 Chrome、Edge 后重试。');
+  return chromium.launch({ headless: false });
+}
+
+async function main() {
+  const browser = await launchBrowser();
+  const disconnected = once(browser, 'disconnected');
+  let assistant;
+  try {
+    const context = await browser.newContext({ viewport: null });
+    assistant = await serveAssistant(context);
+    const wizard = await context.newPage();
+    await wizard.goto(assistant.url);
+    process.once('SIGINT', () => void browser.close());
+    await disconnected;
+  } finally {
+    await browser.close();
+    await assistant?.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => {
+    console.error(error.message.split('\n')[0]);
+    process.exitCode = 1;
+  });
+}

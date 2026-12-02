@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OA 合同评审</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+      color: #172b2c;
+      background: #f2f5f5;
+      --muted: #526769;
+      --border: #d8e1e1;
+      --accent: #0c615a;
+      --accent-dark: #084c46;
+      --surface: #fff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 990px; padding: 40px 24px 32px; margin: 0 auto; }
+    header { margin: 0 0 23px; }
+    h1 { margin: 0 0 7px; font-size: clamp(1.65rem, 4vw, 2.05rem); font-weight: 720; }
+    h2 { margin: 0 0 16px; font-size: 1.045rem; font-weight: 700; }
+    p { margin: 0; }
+    header p, .hint { color: var(--muted); font-size: .9rem; line-height: 1.5; }
+    fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+    form { display: grid; gap: 14px; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 19px 21px;
+    }
+    .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 13px; }
+    .field { display: grid; align-content: start; gap: 6px; grid-column: span 2; min-width: 0; }
+    .field.half { grid-column: span 3; }
+    .field.full { grid-column: 1 / -1; }
+    .field[hidden], [hidden] { display: none; }
+    label { font-size: .875rem; font-weight: 620; }
+    label span { color: #ab411e; }
+    input, select, textarea, button { font: inherit; }
+    input, select, textarea {
+      width: 100%;
+      min-height: 42px;
+      border: 1px solid #acbcbc;
+      border-radius: 6px;
+      padding: 8px 10px;
+      background: #fff;
+      color: inherit;
+      font-size: .9rem;
+    }
+    input::placeholder, textarea::placeholder { color: #65797a; }
+    input[type="file"] { padding: 0 10px 0 0; }
+    input::file-selector-button {
+      min-height: 40px;
+      padding: 0 11px;
+      margin-right: 9px;
+      background: #e6efee;
+      border: 0;
+      border-right: 1px solid var(--border);
+      color: var(--accent-dark);
+      font: inherit;
+      cursor: pointer;
+    }
+    textarea { min-height: 92px; resize: vertical; line-height: 1.55; }
+    :is(input, select, textarea, button):focus-visible { outline: 3px solid #38a99a; outline-offset: 2px; }
+    :is(input, select, textarea, button):disabled { cursor: default; opacity: .68; }
+    button {
+      min-height: 42px;
+      border: 0;
+      border-radius: 6px;
+      padding: 9px 16px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 650;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover:enabled { background: var(--accent-dark); }
+    .actions { display: flex; align-items: center; gap: 14px; }
+    .actions > div { flex: 1; }
+    #workflow-status { line-height: 1.55; font-size: .9rem; overflow-wrap: anywhere; }
+    .actions[data-state="error"] { border-color: #d8a086; }
+    .actions[data-state="error"] #workflow-status, #import-notices { color: #8b411e; }
+    .actions[data-state="saved"] { border-color: #83b1a3; }
+    .actions[data-state="saved"] #workflow-status { color: #07534b; }
+    #request-id { margin-top: 5px; font-size: .87rem; font-weight: 650; }
+    #import-status { margin-top: 9px; }
+    #import-notices { margin: 8px 0 0; padding-left: 1.15rem; font-size: .88rem; line-height: 1.5; }
+    @media (max-width: 750px) {
+      main { padding: 24px 16px; }
+      .field { grid-column: span 3; }
+    }
+    @media (max-width: 480px) {
+      .grid { grid-template-columns: 1fr; }
+      .field, .field.half { grid-column: 1; }
+      .panel { padding: 15px; }
+      .actions { align-items: stretch; flex-direction: column; }
+    }
+  </style>
+  <script src="/assistant.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>OA 合同评审</h1>
+      <p>导入合同并核对资料。程序保存 OA 草稿，提交由经办人在 OA 完成。</p>
+    </header>
+    <form id="workflow">
+      <section class="panel" aria-labelledby="upload-heading">
+        <h2 id="upload-heading">合同文件</h2>
+        <fieldset id="source" class="grid" disabled>
+          <div class="field half">
+            <label for="oa-url">OA 地址 <span aria-hidden="true">*</span></label>
+            <input id="oa-url" type="url" required placeholder="https://oa.example.com" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field half">
+            <label for="contract-file">选择合同 <span aria-hidden="true">*</span></label>
+            <input id="contract-file" type="file" accept=".docx,.xlsx" aria-describedby="file-help import-status" required>
+            <p id="file-help" class="hint">每次一份 Word（.docx）或 Excel（.xlsx）合同。</p>
+          </div>
+        </fieldset>
+        <p id="import-status" class="hint" role="status" hidden></p>
+        <ul id="import-notices" aria-label="合同内容核对提示" hidden></ul>
+      </section>
+
+      <section class="panel" aria-labelledby="fields-heading">
+        <h2 id="fields-heading">评审资料</h2>
+        <fieldset id="review-fields" class="grid" disabled>
+          <div class="field half">
+            <label for="company">我司合同签订主体 <span aria-hidden="true">*</span></label>
+            <input id="company" name="我司合同签订主体" required>
+          </div>
+          <div class="field half">
+            <label for="stamp">印章名称 <span aria-hidden="true">*</span></label>
+            <input id="stamp" name="印章名称" required autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="supplier">客户/供应商</label>
+            <input id="supplier" name="客户/供应商">
+          </div>
+          <div class="field">
+            <label for="amount">合计金额</label>
+            <input id="amount" name="合计金额" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" placeholder="0.00">
+          </div>
+          <div class="field">
+            <label for="currency">币种 <span aria-hidden="true">*</span></label>
+            <input id="currency" name="币种" required>
+          </div>
+          <div class="field">
+            <label for="contract-type">合同类型</label>
+            <select id="contract-type" name="合同类型">
+              <option value="">请选择</option>
+              <option>普通合同</option>
+              <option>框架合同</option>
+              <option>软件系统类合同</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="contract-nature">合同性质</label>
+            <select id="contract-nature" name="合同性质">
+              <option value="">请选择</option>
+              <option>销售合同</option>
+              <option>原材料/成品采购合同</option>
+              <option>物流仓储安装服务合同</option>
+              <option>推广服务合同</option>
+              <option>解除合同</option>
+              <option>其他</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="internal">是否是内部交易合同</label>
+            <select id="internal" name="是否是内部交易合同">
+              <option selected>否</option>
+              <option>是</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="payment">采购合同账期</label>
+            <select id="payment" name="采购合同账期">
+              <option value="">请选择</option>
+              <option>有账期</option>
+              <option>无账期</option>
+            </select>
+          </div>
+          <div id="terms-field" class="field" hidden>
+            <label for="terms">有账期 <span aria-hidden="true">*</span></label>
+            <select id="terms" name="有账期">
+              <option value="">请选择 OA 档位</option>
+              <option>票到7天</option>
+              <option>票到10天</option>
+              <option>票到15天</option>
+              <option>票到20天</option>
+              <option>票到30天</option>
+              <option>票到45天</option>
+              <option>票到60天</option>
+              <option>票到90天</option>
+              <option>票到120天</option>
+              <option>票到150天</option>
+              <option>货到30天付款，款到10天内开票</option>
+              <option>对账后60天</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="advance">预付款比例 <span aria-hidden="true">*</span></label>
+            <select id="advance" name="预付款比例" required>
+              <option value="">请选择 OA 比例</option>
+              <option selected>预付款0%（货到付款）</option>
+              <option>预付款小于等于30%</option>
+              <option>预付款大于30%，小于50%</option>
+              <option>预付款大于等于50%</option>
+              <option>预付款100%（款到发货）</option>
+              <option>合作置换</option>
+              <option>基础合作费+佣金</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label for="details">合同详情</label>
+            <textarea id="details" name="合同详情" rows="3" placeholder="核对采购内容、交货日期和付款原文。"></textarea>
+          </div>
+        </fieldset>
+      </section>
+
+      <div id="actions" class="panel actions">
+        <div>
+          <p id="workflow-status" role="status">正在连接工作流…</p>
+          <p id="request-id" hidden></p>
+        </div>
+        <button id="run" type="submit" disabled>填表并保存</button>
+        <button id="resume" type="button" hidden>复查并保存</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { strToU8, zipSync } from 'fflate';
 import { chromium } from 'playwright';
 import { checkDraftReady, fillContractReview, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
+import { serveAssistant } from './contract-assistant.mjs';
 
 const oaUrl = 'http://oa.test/wui/index.html';
 const contractTitle = '创建 - 合同评审流程';
@@ -49,7 +51,7 @@ function selectOptions(id, options) {
   </ul>`;
 }
 
-function fixture({ title, supplier, currencies }) {
+function fixture({ title, supplier, currencies, details = '人工补录的说明' }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><title>${title}</title></head>
@@ -63,11 +65,14 @@ function fixture({ title, supplier, currencies }) {
     ${lookupField('company', '我司合同签订主体')}
     <tr><td>客户/供应商</td><td><input id="supplier" value="${supplier}"></td></tr>
     <tr><td>合同类型</td>${selectCell('contract-type')}</tr>
+    <tr><td>合同性质</td>${selectCell('contract-nature')}</tr>
     <tr><td>采购合同账期</td>${selectCell('payment-mode')}<td>无账期</td>${selectCell('payment-immediate')}</tr>
     <tr><td>有账期</td>${selectCell('payment-term')}</tr>
+    <tr><td>预付款比例</td>${selectCell('advance-option')}</tr>
+    <tr><td>是否是内部交易合同</td>${selectCell('internal-option')}</tr>
     ${lookupField('currency', '币种')}
     <tr><td>合计金额</td><td><input id="amount"></td><td>金额大写</td><td></td></tr>
-    <tr><td>合同详情</td><td><textarea id="details">人工补录的说明</textarea></td></tr>
+    <tr><td>合同详情</td><td><textarea id="details">${details}</textarea></td></tr>
     <tr><td class="etype_2">审批补充信息</td><td><input id="approval-note" value="已核对"><span>*</span></td></tr>
     <tr><td>附件</td><td>
       <button type="button" id="upload">上传附件</button><input id="attachment-input" type="file" hidden>
@@ -76,9 +81,12 @@ function fixture({ title, supplier, currencies }) {
     ${lookupField('stamp', '印章名称')}
   </tbody></table></form>
   ${selectOptions('contract-type', ['普通合同', '框架合同'])}
+  ${selectOptions('contract-nature', ['原材料/成品采购合同'])}
   ${selectOptions('payment-mode', ['有账期', '无账期'])}
   ${selectOptions('payment-immediate', ['提货时付清'])}
   ${selectOptions('payment-term', ['票到30天', '票到60天'])}
+  ${selectOptions('advance-option', ['预付款0%（货到付款）'])}
+  ${selectOptions('internal-option', ['否', '是'])}
   <div class="ant-modal" role="dialog" hidden>
     <input type="text"><button type="button">搜索</button>
     <table><tbody></tbody></table>
@@ -284,4 +292,76 @@ test('rejects saving from a different origin or an existing form without clickin
     assert.equal(await page.evaluate(() => window.saveCount), 0);
     await verifyNoSubmit(page);
   }
+});
+
+test('imports a contract through the local assistant and saves one OA draft without submitting', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'oa-assistant-test-'));
+  const settings = join(directory, 'settings.json');
+  const context = await browser.newContext();
+  let assistant;
+  t.after(async () => {
+    await context.close();
+    await assistant?.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const formUrl = 'http://oa.test/spa/workflow/static4form/index.html#/main/workflow/req?iscreate=1';
+  await context.route('http://oa.test/**', (route) => {
+    const catalog = new URL(route.request().url()).pathname === '/wui/index.html';
+    return route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: catalog
+        ? `<a href="${formUrl}" target="_blank">合同评审流程</a>`
+        : fixture({ title: contractTitle, supplier: '', currencies: ['人民币'], details: '' }),
+    });
+  });
+
+  assistant = await serveAssistant(context, settings);
+  const stateUrl = new URL('/api/state', assistant.url);
+  assert.equal((await fetch(stateUrl)).status, 403);
+
+  const wizard = await context.newPage();
+  await wizard.goto(assistant.url);
+  await wizard.getByRole('heading', { name: 'OA 合同评审', exact: true }).waitFor();
+  await wizard.locator('#oa-url').fill(oaUrl);
+
+  const filename = '示例采购合同.docx';
+  const terms = '验收完成并收到发票后30个工作日内支付全部货款。';
+  const paragraphs = ['采购合同', '甲方：测试签约主体', '乙方：测试供应商', '合计金额：人民币125.50元', `付款方式：${terms}`]
+    .map(line => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`).join('');
+  const contents = zipSync({
+    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+    '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+    'word/document.xml': strToU8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}</w:body></w:document>`),
+  });
+  await wizard.locator('#contract-file').setInputFiles({
+    name: filename,
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buffer: Buffer.from(contents),
+  });
+  await wizard.locator('#import-status').filter({ hasText: /文件已读取/ }).waitFor({ timeout: 10000 });
+  await wizard.locator('#company').fill(scenarioFields.我司合同签订主体);
+  await wizard.locator('#stamp').fill(scenarioFields.印章名称);
+  await wizard.locator('#supplier').fill(scenarioFields['客户/供应商']);
+  await wizard.locator('#amount').fill('125.50');
+  await wizard.locator('#currency').fill(scenarioFields.币种);
+  await wizard.locator('#contract-type').selectOption('普通合同');
+  await wizard.locator('#contract-nature').selectOption('原材料/成品采购合同');
+  await wizard.locator('#payment').selectOption('有账期');
+  await wizard.locator('#terms').selectOption('票到30天');
+  await wizard.locator('#details').fill(terms);
+
+  const response = wizard.waitForResponse(result => new URL(result.url()).pathname === '/api/run');
+  await wizard.getByRole('button', { name: '填表并保存' }).click();
+  assert.equal((await response).status(), 200);
+  await wizard.locator('#request-id').filter({ hasText: '草稿记录 ID 12345' }).waitFor({ timeout: 20000 });
+
+  const filledForm = context.pages().find(page => page.url().includes('/main/workflow/req?requestid=12345'));
+  assert.ok(filledForm);
+  assert.equal(await filledForm.locator('#attachments a').innerText(), filename);
+  assert.equal(await filledForm.locator('#payment-term').inputValue(), '票到30天');
+  assert.equal(await filledForm.locator('#details').inputValue(), terms);
+  assert.equal(await filledForm.evaluate(() => window.saveCount), 1);
+  await verifyNoSubmit(filledForm);
+  assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { oaUrl });
 });
