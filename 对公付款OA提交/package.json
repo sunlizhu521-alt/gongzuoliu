@@ -1,0 +1,12 @@
+{
+  "name": "oa-corporate-payment",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "scripts": { "start": "node payment-assistant.mjs", "test": "node --test payment.cases.mjs payment-oa.cases.mjs" },
+  "dependencies": {
+    "pdfjs-dist": "5.6.205",
+    "playwright": "1.58.2"
+  }
+}

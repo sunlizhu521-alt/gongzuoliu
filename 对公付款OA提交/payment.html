@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>对公付款OA提交</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+      color: #152443;
+      background: #f3f5fa;
+      --accent: #254c9c;
+      --border: #d7dfed;
+      --secondary: #495978;
+      --warning: #80391c;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { width: min(100%, 1056px); margin: auto; padding: 36px 24px; }
+    header { margin-bottom: 22px; }
+    h1 { margin: 0 0 8px; font-size: clamp(1.7rem, 4vw, 2.2rem); }
+    h2 { margin: 0 0 15px; font-size: 1.08rem; }
+    p { margin: 0; line-height: 1.5; }
+    .hint { color: var(--secondary); font-size: .87rem; }
+    form { display: grid; gap: 14px; }
+    .panel { padding: 20px; border: 1px solid var(--border); border-radius: 10px; background: white; }
+    fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+    .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+    .field { display: grid; align-content: start; gap: 5px; grid-column: span 2; min-width: 0; }
+    .half { grid-column: span 3; }
+    .full { grid-column: 1 / -1; }
+    label { font-size: .89rem; font-weight: 640; }
+    input, textarea, select, button { font: inherit; }
+    input:not([type="checkbox"]), textarea, select {
+      width: 100%; min-height: 42px; min-width: 0; padding: 8px 10px; border: 1px solid #a9b7cf;
+      border-radius: 6px; color: inherit; background: white; font-size: .91rem;
+    }
+    input[readonly] { background: #f1f4f9; }
+    input[type="file"] { padding: 0; }
+    input::file-selector-button {
+      min-height: 40px; border: 0; border-right: 1px solid var(--border); padding: 0 12px;
+      margin-right: 10px; background: #eaf0fc; color: var(--accent); font: inherit; cursor: pointer;
+    }
+    input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent); margin: 0; }
+    textarea { min-height: 75px; resize: vertical; }
+    :is(input, textarea, select, button, .table-wrap):focus-visible { outline: 3px solid #5485df; outline-offset: 2px; }
+    :is(input, select, button):disabled { opacity: .65; cursor: default; }
+    #summary, .table-wrap, .warnings { margin-top: 12px; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+    table { border-collapse: collapse; width: 100%; min-width: 585px; font-size: .87rem; }
+    th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    th { background: #f3f6fb; font-weight: 650; }
+    tbody tr:last-child td { border-bottom: 0; }
+    th:first-child, td:first-child { width: 58px; text-align: center; }
+    th:nth-child(3) { width: 128px; }
+    td:nth-child(2) { width: 42%; overflow-wrap: anywhere; }
+    td:nth-child(4) { overflow-wrap: anywhere; }
+    td select { min-height: 34px; padding: 4px 6px; }
+    .warnings { color: var(--warning); padding-left: 20px; margin-bottom: 0; font-size: .88rem; line-height: 1.55; }
+    .confirm { display: flex; gap: 9px; align-items: flex-start; line-height: 1.5; overflow-wrap: anywhere; }
+    .confirm input { margin-top: 2px; flex: 0 0 auto; }
+    .actions { display: flex; gap: 14px; align-items: center; justify-content: space-between; margin-top: 14px; }
+    #status { min-width: 0; font-size: .9rem; overflow-wrap: anywhere; }
+    #status[data-state="error"] { color: var(--warning); }
+    button { background: var(--accent); color: white; border: 0; border-radius: 6px; min-height: 43px; padding: 8px 16px; font-weight: 650; cursor: pointer; flex-shrink: 0; }
+    button:hover:enabled { background: #193c85; }
+    dl { display: grid; grid-template-columns: max-content 1fr; margin: 12px 0 0; gap: 5px 12px; font-size: .87rem; line-height: 1.5; }
+    dt { font-weight: 650; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    @media (max-width: 680px) {
+      main { padding: 24px 14px; }
+      .field { grid-column: span 3; }
+      .full { grid-column: 1 / -1; }
+    }
+    @media (max-width: 460px) {
+      .panel { padding: 14px; }
+      .grid { grid-template-columns: 1fr; }
+      .field { grid-column: 1; }
+      .actions { align-items: stretch; flex-direction: column-reverse; }
+    }
+  </style>
+  <script type="module" src="/payment-ui.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>对公付款OA提交</h1>
+      <p class="hint">选取付款资料，核对后填写 OA 并扫描发票。请在公司 OA 核对表单并正式提交。</p>
+    </header>
+    <form id="payment-form" autocomplete="off">
+      <section class="panel" aria-labelledby="source-heading">
+        <h2 id="source-heading">付款资料</h2>
+        <fieldset id="source" class="grid" disabled>
+          <div class="field half">
+            <label for="folder">选择资料文件夹</label>
+            <input id="folder" type="file" webkitdirectory multiple aria-describedby="folder-hint">
+            <p class="hint" id="folder-hint">可选择一家供应商的文件夹，或包含多家供应商的上一级文件夹。</p>
+          </div>
+          <div class="field half">
+            <label for="groups">供应商资料</label>
+            <select id="groups" disabled></select>
+          </div>
+        </fieldset>
+        <p id="summary" class="hint" role="status" hidden></p>
+        <ul id="warnings" class="warnings" aria-label="资料核对提示" hidden></ul>
+        <div id="file-table" class="table-wrap" tabindex="0" role="region" aria-label="资料文件" hidden>
+          <table>
+            <thead><tr><th scope="col">纳入</th><th scope="col">文件</th><th scope="col">类型</th><th scope="col">识别结果</th></tr></thead>
+            <tbody id="file-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="details-heading">
+        <h2 id="details-heading">OA 表单</h2>
+        <fieldset id="details" class="grid" disabled>
+          <div class="field half">
+            <label for="oaUrl">公司 OA 地址（必填）</label>
+            <input id="oaUrl" name="oaUrl" type="url" placeholder="https://" spellcheck="false" required>
+          </div>
+          <div class="field half">
+            <label for="payee">收款单位（必填）</label>
+            <input id="payee" name="payee" required>
+          </div>
+          <div class="field half">
+            <label for="company">业务所属公司</label>
+            <input id="company" name="company">
+          </div>
+          <div class="field half">
+            <label for="title">申请标题</label>
+            <input id="title" name="title">
+          </div>
+          <div class="field">
+            <label for="date">要求付款日期</label>
+            <input id="date" name="date" placeholder="YYYY-MM-DD" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}">
+          </div>
+          <div class="field">
+            <label for="order">合同/订单号</label>
+            <input id="order" name="order">
+          </div>
+          <div class="field">
+            <label for="apNumber">应付单单号（核对用）</label>
+            <input id="apNumber" name="apNumber">
+          </div>
+          <div class="field">
+            <label for="gross">发票价税合计（元）</label>
+            <input id="gross" readonly placeholder="待识别">
+          </div>
+          <div class="field">
+            <label for="contractAmount">合同金额</label>
+            <input id="contractAmount" name="contractAmount" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?">
+          </div>
+          <div class="field">
+            <label for="paymentAmount">本次付款金额（核对用）</label>
+            <input id="paymentAmount" name="paymentAmount" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" aria-describedby="amount-hint">
+            <p class="hint" id="amount-hint">按本次申请填写，到 OA 逐张确认付款金额。</p>
+          </div>
+          <div class="field">
+            <label for="prepayment">是否为预付款</label>
+            <select id="prepayment" name="prepayment"><option value="">请选择</option><option>是</option><option>否</option></select>
+          </div>
+          <div class="field">
+            <label for="currency">币种</label>
+            <input id="currency" name="currency">
+          </div>
+          <div class="field full">
+            <label for="notes">付款说明或合同条款</label>
+            <textarea id="notes" name="notes" rows="2"></textarea>
+          </div>
+        </fieldset>
+      </section>
+
+      <section class="panel" aria-label="运行确认">
+        <label class="confirm" for="confirmed">
+          <input id="confirmed" name="confirmed" type="checkbox" required disabled>
+          <span>我已核对资料，确认本单尚未提交，允许上传至公司 OA。发票原件会作为 OA 附件，并送至发票云（我的票夹，inc.mypiaojia.com）扫描录入。</span>
+        </label>
+        <div class="actions">
+          <p id="status" role="status">正在连接本机助手…</p>
+          <button id="run" type="submit" disabled>填入 OA 并扫描发票</button>
+        </div>
+        <dl id="result" aria-label="OA 处理结果" hidden></dl>
+      </section>
+    </form>
+  </main>
+</body>
+</html>
