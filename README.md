@@ -8,7 +8,8 @@
 
 - Windows 免安装版双击外层的 `双击启动合同OA.cmd`。首次运行会使用 Windows 自带的 `tar.exe` 解包 64 位 Node.js，程序与依赖都在 `程序文件` 文件夹内。
 - Windows 直接使用 GitHub 源码时，双击 `Start-Contract-Review.cmd`。启动器支持解压在 `runtime/windows-x64` 的便携版 Node.js，`node.exe` 和 `npm.cmd` 放在这个目录下即可。也可以使用电脑上已安装的 Node.js 22 或更新的 LTS 版本，首次启动会准备依赖。[Node.js 下载](https://nodejs.org/)
-- macOS 安装 Node.js 22 或更新的 LTS 版本后，双击 `启动合同评审.command`。[Node.js 下载](https://nodejs.org/)
+- Apple 芯片 Mac 的免安装版双击外层的 `启动合同评审.command`，首次运行会在「程序文件」中解包 Node.js。
+- Intel Mac 使用同一目录结构时，先安装对应的 Node.js 22 或更新的 LTS 版本，再双击 `启动合同评审.command`。Mac 上直接使用 GitHub 源码时也可用系统安装的 Node.js。[Node.js 下载](https://nodejs.org/)
 
 1. 在窗口选择一份 `.docx` 或 `.xlsx` 采购合同。程序会尝试读取合同主体、供应商、金额和能明确识别的付款档位。OA 标题使用去掉扩展名的合同文件名。请核对读出的值，并补齐资料。
 2. 首次填写公司 OA 地址。核对以后点「填表并保存」。第一次出现登录页时使用本人账号登录，程序会复用本机工作流浏览器的有效登录状态。OA 登录过期或退出账号后，在 OA 页面重新登录。
@@ -47,6 +48,12 @@ npx playwright install chromium
 需要在打开浏览器前检查资料时，运行 `node contract-review.mjs --validate "local/申请资料.json"`。除已核实的 OA 默认标题外，已有不同内容的字段会提示人工处理。对于不同组织、合同性质及账期联动，按 OA 实际显示的字段和选项填写。
 
 本仓库公开。实际合同和填写资料放在本机的 `local/` 目录或团队批准的存储位置。请使用本人账号登录工作流浏览器。
+
+## 双平台打包
+
+使用 `tools/package-contract-oa.py` 一次生成 Mac 和 Windows 压缩包。两包使用相同的程序文件、依赖与锁文件，并在打包后逐文件核对源码。
+
+打包工具使用 `npm ci --ignore-scripts --omit=optional` 生成的 `node_modules`。运行时目录中准备 `macos-arm64/node-macos.tar.xz` 和 `windows-x64/node-win-x64.7z`，各自带 `LICENSE`。可运行 `python3 tools/package-contract-oa.py --help` 查看参数。
 
 ## 验证
 
