@@ -288,11 +288,13 @@ function extractFields(rows) {
   const term = valuesFor(rows, /^(?:采购合同账期|账期)$/).join(' ');
   const noTerm = /^(?:无账期)$|[☑✓√■]\s*无账期/.test(term.trim());
   const withTerm = /^(?:有账期)$|[☑✓√■]\s*有账期/.test(term.trim());
-  const invoiceReceipt = /(?:(?:收到|收取|取得|签收|收讫)(?:[^，。；\d]{0,18})?发票|收票|票到|发票(?:到达|收到|送达))(?:之日|日起)?[\s后自:：]*(\d{1,3})\s*(?:个\s*)?(?:工作日|天|日)/g;
-  const invoiceMatch = payment.length === 1 ? [...payment[0].matchAll(invoiceReceipt)] : [];
-  const singleDeadline = payment.length === 1 && [...payment[0].matchAll(/\d+\s*(?:个\s*)?(?:工作日|天|日)/g)].length === 1;
+  const paymentText = payment.length === 1 ? payment[0].normalize('NFKC') : '';
+  const invoiceReceipt = /(?:(?:收到|收取|取得|签收|收讫)(?:[^，。；,;\d]{0,18})?发票|收票|票到|发票(?:到达|收到|送达))(?:之日(?:起)?|日起)?[\s后自:：]*(\d{1,3})\s*(?:个\s*)?(?:工作日|天|日)/g;
+  const invoiceMatch = [...paymentText.matchAll(invoiceReceipt)];
+  const calendarDates = /(?:每月|(?:\d{4}\s*年\s*)?\d{1,2}\s*月)\s*(?:\d{1,2}\s*[日号]?\s*[-—–~至到]\s*)?\d{1,2}\s*[日号]/g;
+  const singleDeadline = [...paymentText.replace(calendarDates, '').matchAll(/\d+\s*(?:个\s*)?(?:工作日|天|日)/g)].length === 1;
   const days = singleDeadline && invoiceMatch.length === 1 && invoiceMatch[0][1];
-  if (days && INVOICE_DAYS.has(days) && !noTerm && !/分期|月结/.test(payment[0])) {
+  if (days && INVOICE_DAYS.has(days) && !noTerm && !/分期|月结/.test(paymentText)) {
     fields.采购合同账期 = '有账期';
     fields.有账期 = `票到${days}天`;
   } else if (noTerm && !withTerm && !days) {

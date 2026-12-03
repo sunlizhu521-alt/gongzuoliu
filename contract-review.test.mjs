@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { strToU8, zipSync } from 'fflate';
 import { chromium } from 'playwright';
+import { readPurchaseContract } from './contract-document.mjs';
 import { checkDraftReady, fillContractReview, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { serveAssistant } from './contract-assistant.mjs';
 
@@ -84,7 +85,7 @@ function fixture({ title, supplier, currencies, details = '人工补录的说明
   ${selectOptions('contract-nature', ['原材料/成品采购合同'])}
   ${selectOptions('payment-mode', ['有账期', '无账期'])}
   ${selectOptions('payment-immediate', ['提货时付清'])}
-  ${selectOptions('payment-term', ['票到30天', '票到60天'])}
+  ${selectOptions('payment-term', ['票到30天', '票到60天', '票到120天'])}
   ${selectOptions('advance-option', ['预付款0%（货到付款）'])}
   ${selectOptions('internal-option', ['否', '是'])}
   <div class="ant-modal" role="dialog" hidden>
@@ -309,6 +310,16 @@ function purchaseContractFile({ filename, supplier, amount, terms }) {
   };
 }
 
+test('leaves payment terms for review when the contract gives different payment deadlines', () => {
+  const file = purchaseContractFile({
+    filename: '示例采购合同.docx', supplier: '测试供应商', amount: '125.50',
+    terms: '收到发票之日起120天内支付一半货款，剩余款项于验收后30天内付清。',
+  });
+  const { fields, notices } = readPurchaseContract(file.name, file.buffer);
+  assert.equal(fields.有账期, undefined);
+  assert.ok(notices.some(notice => notice.includes('账期')));
+});
+
 test('saves separate OA drafts through the local assistant before and after a manual submit', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'oa-assistant-test-'));
   const settings = join(directory, 'settings.json');
@@ -344,6 +355,7 @@ test('saves separate OA drafts through the local assistant before and after a ma
   await wizard.locator('#oa-url').fill(oaUrl);
 
   const filename = '示例采购合同.docx';
+  const title = '示例采购合同';
   const terms = '验收完成并收到发票后30个工作日内支付全部货款。';
   await wizard.locator('#contract-file').setInputFiles(purchaseContractFile({
     filename, supplier: '测试供应商', amount: '125.50', terms,
@@ -356,8 +368,8 @@ test('saves separate OA drafts through the local assistant before and after a ma
   await wizard.locator('#currency').fill(scenarioFields.币种);
   await wizard.locator('#contract-type').selectOption('普通合同');
   await wizard.locator('#contract-nature').selectOption('原材料/成品采购合同');
-  await wizard.locator('#payment').selectOption('有账期');
-  await wizard.locator('#terms').selectOption('票到30天');
+  assert.equal(await wizard.locator('#payment').inputValue(), '有账期');
+  assert.equal(await wizard.locator('#terms').inputValue(), '票到30天');
   await wizard.locator('#details').fill(terms);
 
   const response = wizard.waitForResponse(result => new URL(result.url()).pathname === '/api/run');
@@ -367,6 +379,7 @@ test('saves separate OA drafts through the local assistant before and after a ma
 
   const filledForm = context.pages().find(page => page.url().includes('/main/workflow/req?requestid=12345'));
   assert.ok(filledForm);
+  assert.equal(await filledForm.locator('#requestname').inputValue(), title);
   assert.equal(await filledForm.locator('#attachments a').innerText(), filename);
   assert.equal(await filledForm.locator('#payment-term').inputValue(), '票到30天');
   assert.equal(await filledForm.locator('#details').inputValue(), terms);
@@ -377,9 +390,10 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.equal(await filledForm.evaluate(() => window.submitCount), 1);
   await wizard.bringToFront();
 
-  const nextFile = '第二份采购合同.docx';
+  const nextFile = '第二份采购合同V2.1.docx';
+  const nextTitle = '第二份采购合同V2.1';
   const nextSupplier = '另一家测试供应商';
-  const nextTerms = '验收完成并收到发票后60个工作日内支付全部货款。';
+  const nextTerms = '双方每月1日-10日对账，甲方自收到该发票之日起 120 天内以银行转账付款。';
   const fileChooser = wizard.waitForEvent('filechooser');
   await wizard.getByRole('button', { name: '继续处理下一份' }).click();
   const chooser = await fileChooser;
@@ -391,18 +405,21 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.equal(await wizard.locator('#oa-url').inputValue(), oaUrl);
   assert.equal(await wizard.locator('#supplier').inputValue(), nextSupplier);
   assert.equal(await wizard.locator('#amount').inputValue(), '378.90');
-  assert.equal(await wizard.locator('#terms').inputValue(), '票到60天');
+  assert.equal(await wizard.locator('#payment').inputValue(), '有账期');
+  assert.equal(await wizard.locator('#terms').inputValue(), '票到120天');
   await wizard.locator('#stamp').fill(scenarioFields.印章名称);
   await wizard.getByRole('button', { name: '填表并保存' }).click();
   await wizard.locator('#request-id').filter({ hasText: '草稿记录 ID 12346' }).waitFor({ timeout: 20000 });
 
   const nextForm = context.pages().find(page => page.url().includes('/main/workflow/req?requestid=12346'));
   assert.ok(nextForm);
+  assert.equal(await nextForm.locator('#requestname').inputValue(), nextTitle);
   assert.equal(await nextForm.locator('#supplier').inputValue(), nextSupplier);
   assert.equal(await nextForm.locator('#attachments a').innerText(), nextFile);
-  assert.equal(await nextForm.locator('#payment-term').inputValue(), '票到60天');
+  assert.equal(await nextForm.locator('#payment-term').inputValue(), '票到120天');
   assert.equal(await nextForm.evaluate(() => window.saveCount), 1);
   await verifyNoSubmit(nextForm);
+  assert.equal(await filledForm.locator('#requestname').inputValue(), title);
   assert.equal(await filledForm.locator('#attachments a').innerText(), filename);
   assert.equal(await filledForm.evaluate(() => window.saveCount), 1);
   assert.equal(await filledForm.evaluate(() => window.submitCount), 1);

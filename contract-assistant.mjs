@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, parse } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
@@ -171,10 +171,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       try {
         const data = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
         input = await validateContractInput({ oaUrl: data.oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
-        const { fields } = input;
-        if (!fields.标题 && fields['客户/供应商']) {
-          fields.标题 = ['合同评审流程', fields['客户/供应商'], fields.合计金额, fields.币种].filter(Boolean).join(' ');
-        }
+        input.fields.标题 = parse(input.attachments[0]).name;
         status.oaUrl = input.oaUrl;
         await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
           writeFile(settingsPath, JSON.stringify({ oaUrl: input.oaUrl }, null, 2), { mode: 0o600 })).catch(() => {});
