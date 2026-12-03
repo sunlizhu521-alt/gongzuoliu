@@ -4,10 +4,11 @@
 
 ## 双击启动
 
-从 ZIP 解压整个文件夹。电脑上首次使用前，请安装 Node.js 22 或更新的 LTS 版本。启动器在首次运行时安装程序依赖；有 Chrome 或 Edge 时优先使用已有浏览器。[Node.js 下载](https://nodejs.org/)
+从 ZIP 解压整个文件夹。有 Chrome 或 Edge 时，程序优先使用已安装的浏览器。
 
-- macOS 双击 `启动合同评审.command`。
-- Windows 双击 `Start-Contract-Review.cmd`。
+- Windows 免安装版双击 `双击启动合同OA.cmd`，程序会使用包内的 Windows 64 位 Node.js 和已准备好的依赖。
+- Windows 直接使用 GitHub 源码时，双击 `Start-Contract-Review.cmd`。启动器支持解压在 `runtime/windows-x64` 的便携版 Node.js，`node.exe` 和 `npm.cmd` 放在这个目录下即可。也可以使用电脑上已安装的 Node.js 22 或更新的 LTS 版本，首次启动会准备依赖。[Node.js 下载](https://nodejs.org/)
+- macOS 安装 Node.js 22 或更新的 LTS 版本后，双击 `启动合同评审.command`。[Node.js 下载](https://nodejs.org/)
 
 1. 在窗口选择一份 `.docx` 或 `.xlsx` 采购合同。程序会尝试读取合同主体、供应商、金额和能明确识别的付款档位。请核对读出的值，并补齐资料。
 2. 首次填写公司 OA 地址。核对以后点「填表并保存」。第一次出现登录页时使用本人账号登录，程序会复用本机工作流浏览器的有效登录状态。OA 登录过期或退出账号后，在 OA 页面重新登录。
