@@ -7,7 +7,8 @@
   },
   "scripts": {
     "test": "node --test",
-    "oa-download": "node \"下载备货&发货OA流程/download.mjs\""
+    "oa-download": "node \"下载备货&发货OA流程/download.mjs\"",
+    "oa-payment-approve": "node \"对公付款OA审批/review.mjs\""
   },
   "dependencies": {
     "fflate": "0.8.2",
