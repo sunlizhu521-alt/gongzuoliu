@@ -51,7 +51,7 @@ function selectOptions(id, options) {
   </ul>`;
 }
 
-function fixture({ title, supplier, currencies, details = '人工补录的说明' }) {
+function fixture({ title, supplier, currencies, details = '人工补录的说明', requestId = 12345 }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><title>${title}</title></head>
@@ -98,7 +98,7 @@ function fixture({ title, supplier, currencies, details = '人工补录的说明
     window.submitCount = 0;
     document.querySelector('#save').onclick = () => {
       window.saveCount += 1;
-      window.location.hash = '/main/workflow/req?requestid=12345';
+      window.location.hash = '/main/workflow/req?requestid=${requestId}';
     };
     document.querySelector('#submit').onclick = () => window.submitCount += 1;
 
@@ -294,7 +294,22 @@ test('rejects saving from a different origin or an existing form without clickin
   }
 });
 
-test('imports a contract through the local assistant and saves one OA draft without submitting', async (t) => {
+function purchaseContractFile({ filename, supplier, amount, terms }) {
+  const paragraphs = ['采购合同', '甲方：测试签约主体', `乙方：${supplier}`, `合计：人民币${amount}元`, `付款方式：${terms}`]
+    .map(line => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`).join('');
+  const contents = zipSync({
+    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+    '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+    'word/document.xml': strToU8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}</w:body></w:document>`),
+  });
+  return {
+    name: filename,
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    buffer: Buffer.from(contents),
+  };
+}
+
+test('saves separate OA drafts through the local assistant before and after a manual submit', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'oa-assistant-test-'));
   const settings = join(directory, 'settings.json');
   const context = await browser.newContext();
@@ -306,13 +321,16 @@ test('imports a contract through the local assistant and saves one OA draft with
   });
 
   const formUrl = 'http://oa.test/spa/workflow/static4form/index.html#/main/workflow/req?iscreate=1';
+  const formPath = new URL(formUrl).pathname;
+  let requestId = 12345;
   await context.route('http://oa.test/**', (route) => {
-    const catalog = new URL(route.request().url()).pathname === '/wui/index.html';
+    const path = new URL(route.request().url()).pathname;
+    if (path !== '/wui/index.html' && path !== formPath) return route.fulfill({ status: 404 });
     return route.fulfill({
       contentType: 'text/html; charset=utf-8',
-      body: catalog
+      body: path === '/wui/index.html'
         ? `<a href="${formUrl}" target="_blank">合同评审流程</a>`
-        : fixture({ title: contractTitle, supplier: '', currencies: ['人民币'], details: '' }),
+        : fixture({ title: contractTitle, supplier: '', currencies: ['人民币'], details: '', requestId: requestId++ }),
     });
   });
 
@@ -327,18 +345,9 @@ test('imports a contract through the local assistant and saves one OA draft with
 
   const filename = '示例采购合同.docx';
   const terms = '验收完成并收到发票后30个工作日内支付全部货款。';
-  const paragraphs = ['采购合同', '甲方：测试签约主体', '乙方：测试供应商', '合计金额：人民币125.50元', `付款方式：${terms}`]
-    .map(line => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`).join('');
-  const contents = zipSync({
-    '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
-    '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
-    'word/document.xml': strToU8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}</w:body></w:document>`),
-  });
-  await wizard.locator('#contract-file').setInputFiles({
-    name: filename,
-    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    buffer: Buffer.from(contents),
-  });
+  await wizard.locator('#contract-file').setInputFiles(purchaseContractFile({
+    filename, supplier: '测试供应商', amount: '125.50', terms,
+  }));
   await wizard.locator('#import-status').filter({ hasText: /文件已读取/ }).waitFor({ timeout: 10000 });
   await wizard.locator('#company').fill(scenarioFields.我司合同签订主体);
   await wizard.locator('#stamp').fill(scenarioFields.印章名称);
@@ -363,5 +372,39 @@ test('imports a contract through the local assistant and saves one OA draft with
   assert.equal(await filledForm.locator('#details').inputValue(), terms);
   assert.equal(await filledForm.evaluate(() => window.saveCount), 1);
   await verifyNoSubmit(filledForm);
+
+  await filledForm.locator('#submit').click();
+  assert.equal(await filledForm.evaluate(() => window.submitCount), 1);
+  await wizard.bringToFront();
+
+  const nextFile = '第二份采购合同.docx';
+  const nextSupplier = '另一家测试供应商';
+  const nextTerms = '验收完成并收到发票后60个工作日内支付全部货款。';
+  const fileChooser = wizard.waitForEvent('filechooser');
+  await wizard.getByRole('button', { name: '继续处理下一份' }).click();
+  const chooser = await fileChooser;
+  assert.equal(await wizard.locator('#request-id').textContent(), '草稿记录 ID 12345');
+  await chooser.setFiles(purchaseContractFile({
+    filename: nextFile, supplier: nextSupplier, amount: '378.90', terms: nextTerms,
+  }));
+  await wizard.locator('#request-id').waitFor({ state: 'hidden' });
+  assert.equal(await wizard.locator('#oa-url').inputValue(), oaUrl);
+  assert.equal(await wizard.locator('#supplier').inputValue(), nextSupplier);
+  assert.equal(await wizard.locator('#amount').inputValue(), '378.90');
+  assert.equal(await wizard.locator('#terms').inputValue(), '票到60天');
+  await wizard.locator('#stamp').fill(scenarioFields.印章名称);
+  await wizard.getByRole('button', { name: '填表并保存' }).click();
+  await wizard.locator('#request-id').filter({ hasText: '草稿记录 ID 12346' }).waitFor({ timeout: 20000 });
+
+  const nextForm = context.pages().find(page => page.url().includes('/main/workflow/req?requestid=12346'));
+  assert.ok(nextForm);
+  assert.equal(await nextForm.locator('#supplier').inputValue(), nextSupplier);
+  assert.equal(await nextForm.locator('#attachments a').innerText(), nextFile);
+  assert.equal(await nextForm.locator('#payment-term').inputValue(), '票到60天');
+  assert.equal(await nextForm.evaluate(() => window.saveCount), 1);
+  await verifyNoSubmit(nextForm);
+  assert.equal(await filledForm.locator('#attachments a').innerText(), filename);
+  assert.equal(await filledForm.evaluate(() => window.saveCount), 1);
+  assert.equal(await filledForm.evaluate(() => window.submitCount), 1);
   assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { oaUrl });
 });

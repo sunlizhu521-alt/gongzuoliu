@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -6,10 +5,10 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
 import { validateContractInput } from './contract-input.mjs';
+import { launchOaBrowser } from './oa-browser.mjs';
 
 const source = dirname(fileURLToPath(import.meta.url));
 async function readBody(request, limit) {
@@ -46,9 +45,16 @@ function uploadName(request) {
 async function openReviewForm(context, oaUrl) {
   const origin = new URL(oaUrl).origin;
   const destination = new URL('/wui/index.html#/main/workflow/add?menuIds=1,12&menuPathIds=1,12', origin);
-  const catalog = await context.newPage();
+  const existing = context.pages().find(page => {
+    const url = new URL(page.url());
+    return url.origin === origin && url.pathname === destination.pathname &&
+      url.hash.split('?')[0] === '#/main/workflow/add';
+  });
+  const catalog = existing ?? await context.newPage();
   await catalog.bringToFront();
-  await catalog.goto(destination.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const navigation = { waitUntil: 'domcontentloaded', timeout: 30000 };
+  if (existing) await catalog.reload(navigation);
+  else await catalog.goto(destination.href, navigation);
 
   const reviewLink = catalog.getByText('合同评审流程', { exact: true }).filter({ visible: true });
   await reviewLink.first().waitFor({ timeout: 180000 }).catch(() => {
@@ -97,8 +103,10 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
     }
 
     const requestId = await saveContractReview(form, input.oaUrl);
+    const completedAttachment = attachment;
     attachment = undefined;
     setStatus('saved', `草稿 ${requestId} 已保存。请在 OA 复核后提交。`, { requestId });
+    if (completedAttachment) await rm(dirname(completedAttachment), { recursive: true, force: true }).catch(() => {});
   }
 
   async function run() {
@@ -174,7 +182,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         setStatus('idle', '请核对表单资料。');
         throw error;
       }
-      setStatus('running', '正在打开 OA。出现登录页时，请在该页使用本人账号登录。');
+      setStatus('running', '正在打开 OA。若登录已过期，请在 OA 页面使用本人账号重新登录。');
       void run().catch(fail);
       return sendJson(response, 200, status);
     }
@@ -206,35 +214,28 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   };
 }
 
-async function launchBrowser() {
-  for (const channel of ['chrome', 'msedge', undefined]) {
-    try {
-      return await chromium.launch({ channel, headless: false });
-    } catch {
-      // Try the next local browser first.
-    }
-  }
-  console.log('首次启动，正在安装工作流浏览器。');
-  const cli = join(dirname(fileURLToPath(import.meta.resolve('playwright'))), 'cli.js');
-  const installer = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
-  const [code] = await once(installer, 'exit');
-  if (code !== 0) throw new Error('浏览器安装未完成。请检查网络，或安装 Chrome、Edge 后重试。');
-  return chromium.launch({ headless: false });
-}
-
 async function main() {
-  const browser = await launchBrowser();
-  const disconnected = once(browser, 'disconnected');
+  const context = await launchOaBrowser();
+  const closed = once(context, 'close');
+  const closeContext = () => void context.close().catch(() => {});
+  const watchPage = page => page.once('close', () => {
+    if (context.pages().every(openPage => openPage.isClosed())) closeContext();
+  });
+  context.on('page', watchPage);
+  context.pages().forEach(watchPage);
+  process.once('SIGINT', closeContext);
   let assistant;
   try {
-    const context = await browser.newContext({ viewport: null });
     assistant = await serveAssistant(context);
-    const wizard = await context.newPage();
+    const pages = context.pages();
+    const restoredWizard = pages.find(page => /^http:\/\/127\.0\.0\.1:\d+\/#[-\w]{32}$/.test(page.url()));
+    const wizard = restoredWizard ?? pages.find(page => page.url() === 'about:blank') ?? await context.newPage();
     await wizard.goto(assistant.url);
-    process.once('SIGINT', () => void browser.close());
-    await disconnected;
+    await wizard.bringToFront();
+    await closed;
   } finally {
-    await browser.close();
+    process.off('SIGINT', closeContext);
+    await context.close();
     await assistant?.close();
   }
 }

@@ -17,6 +17,7 @@ const status = document.querySelector('#workflow-status');
 const requestId = document.querySelector('#request-id');
 const run = document.querySelector('#run');
 const resume = document.querySelector('#resume');
+const nextContract = document.querySelector('#next-contract');
 const token = location.hash.slice(1);
 const fields = [...fieldset.elements].filter(field => field.name);
 const ongoingStates = new Set(['running', 'needs-input']);
@@ -51,9 +52,11 @@ function syncControls() {
   source.disabled = !connected || busy || inProgress;
   fieldset.disabled = !connected || !hasFile || busy || inProgress || state !== 'idle';
   run.disabled = fieldset.disabled;
-  run.hidden = state === 'needs-input';
+  run.hidden = state === 'needs-input' || state === 'saved';
   resume.hidden = state !== 'needs-input';
   resume.disabled = busy;
+  nextContract.hidden = state !== 'saved';
+  nextContract.disabled = !connected || busy;
 }
 
 function showMessage(message, mode = state) {
@@ -67,7 +70,8 @@ function showState(data) {
   state = data.state;
   if (!oaUrl.value && data.oaUrl) oaUrl.value = data.oaUrl;
   if (state === 'saved' || state === 'error') hasFile = false;
-  showMessage(data.message || defaultMessage[state]);
+  const message = data.message || defaultMessage[state];
+  showMessage(state === 'saved' ? `${message}回到此页可继续处理下一份。` : message);
   requestId.textContent = data.requestId ? `草稿记录 ID ${data.requestId}` : '';
   requestId.hidden = !data.requestId;
   syncControls();
@@ -145,6 +149,7 @@ fileInput.addEventListener('change', async () => {
     fillImported(data);
     hasFile = true;
     state = 'idle';
+    requestId.textContent = '';
     requestId.hidden = true;
     showMessage(defaultMessage.idle);
   } catch (error) {
@@ -181,6 +186,11 @@ form.addEventListener('submit', event => {
 
 resume.addEventListener('click', () => {
   if (!busy && state === 'needs-input') void sendAction('/api/resume');
+});
+nextContract.addEventListener('click', () => {
+  if (nextContract.disabled || state !== 'saved') return;
+  fileInput.value = '';
+  fileInput.click();
 });
 company.addEventListener('input', updateStamp);
 payment.addEventListener('change', syncTerms);
