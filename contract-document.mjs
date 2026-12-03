@@ -5,6 +5,7 @@ export const MAX_CONTRACT_BYTES = 24 * 1024 * 1024;
 const XML_LIMIT = 6 * 1024 * 1024;
 const SHEET_XML = /^xl\/worksheets\/sheet\d+\.xml$/;
 const INVOICE_DAYS = new Set(['7', '10', '15', '20', '30', '45', '60', '90', '120', '150']);
+const FULL_ADVANCE = '预付款100%（款到发货）';
 
 function officeXml(bytes, accept) {
   if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > MAX_CONTRACT_BYTES) {
@@ -247,7 +248,7 @@ function advanceOption(rows, payment) {
   if (percent <= 30) return '预付款小于等于30%';
   if (percent < 50) return '预付款大于30%，小于50%';
   if (percent < 100) return '预付款大于等于50%';
-  return '预付款100%（款到发货）';
+  return FULL_ADVANCE;
 }
 
 function extractFields(rows) {
@@ -294,16 +295,23 @@ function extractFields(rows) {
   const calendarDates = /(?:每月|(?:\d{4}\s*年\s*)?\d{1,2}\s*月)\s*(?:\d{1,2}\s*[日号]?\s*[-—–~至到]\s*)?\d{1,2}\s*[日号]/g;
   const singleDeadline = [...paymentText.replace(calendarDates, '').matchAll(/\d+\s*(?:个\s*)?(?:工作日|天|日)/g)].length === 1;
   const days = singleDeadline && invoiceMatch.length === 1 && invoiceMatch[0][1];
+  const advance = advanceOption(rows, payment);
+  const chosenPayment = paymentText.replace(/[□☐▢]\s*(?:先款后货|款到(?:发货|交货|交付)|先货后款|货到付款)/g, '');
+  const paidBeforeDelivery = /先款后货|款到(?:发货|交货|交付)|(?:付清(?:全部|全额)?(?:货款|合同款|全款)|(?:全款|全部货款)到账|(?:全额|一次性)[^。;]{0,22}(?:付款|支付)[^。;]{0,18}(?:付款|到账))(?:后|方可|才)[^。;]{0,24}(?:发货|交货|交付|送至|送货)/.test(chosenPayment);
+  const laterPayment = /先货后款|货到付款|分期|分批付款|尾款|余款|(?:到货|收货|验收|发货|交货|交付)后[^。;]{0,18}(?:付款|结算)/.test(chosenPayment);
+  const conditionalAdvance = /(?:并非|非|不(?:是|采用|执行|适用|实行|要求)?|不得(?:要求)?|如需|若需)\s*(?:先款后货|款到(?:发货|交货|交付))/.test(chosenPayment);
+  const fullBeforeDelivery = paidBeforeDelivery && !laterPayment && !conditionalAdvance && !withTerm && !invoiceMatch.length &&
+    (advance === undefined || advance === FULL_ADVANCE);
   if (days && INVOICE_DAYS.has(days) && !noTerm && !/分期|月结/.test(paymentText)) {
     fields.采购合同账期 = '有账期';
     fields.有账期 = `票到${days}天`;
-  } else if (noTerm && !withTerm && !days) {
+  } else if ((noTerm && !withTerm && !days) || fullBeforeDelivery) {
     fields.采购合同账期 = '无账期';
   } else {
     notices.push('请按合同原文核对采购合同账期和付款档位。');
   }
-  const advance = advanceOption(rows, payment);
   if (advance !== undefined) fields.预付款比例 = advance;
+  else if (fullBeforeDelivery) fields.预付款比例 = FULL_ADVANCE;
   if (advance === '') notices.push('合同提及预付款或定金，请核对并选择「预付款比例」。');
 
   const details = [];

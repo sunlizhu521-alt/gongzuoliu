@@ -320,6 +320,38 @@ test('leaves payment terms for review when the contract gives different payment 
   assert.ok(notices.some(notice => notice.includes('账期')));
 });
 
+test('recognizes full payment before shipment without a separate credit-term or prepayment field', () => {
+  for (const terms of ['双方约定先款后货。', '付清全部货款后发货。', '☑先款后货 □货到付款']) {
+    const file = purchaseContractFile({
+      filename: '示例采购合同.docx', supplier: '测试供应商', amount: '125.50', terms,
+    });
+    const { fields } = readPurchaseContract(file.name, file.buffer);
+    assert.equal(fields.采购合同账期, '无账期', terms);
+    assert.equal(fields.预付款比例, '预付款100%（款到发货）', terms);
+  }
+});
+
+test('ignores unchecked and negated prepayment terms', () => {
+  for (const terms of ['□先款后货 ☑货到付款', '本合同不采用先款后货。']) {
+    const file = purchaseContractFile({
+      filename: '示例采购合同.docx', supplier: '测试供应商', amount: '125.50', terms,
+    });
+    const { fields } = readPurchaseContract(file.name, file.buffer);
+    assert.equal(fields.采购合同账期, undefined, terms);
+    assert.equal(fields.预付款比例, undefined, terms);
+  }
+});
+
+test('preserves a partial 30 percent prepayment when the balance is due after shipment', () => {
+  const file = purchaseContractFile({
+    filename: '示例采购合同.docx', supplier: '测试供应商', amount: '125.50',
+    terms: '预付款为30%，卖方收到预付款后发货，买方于验收后30天内付清尾款。',
+  });
+  const { fields } = readPurchaseContract(file.name, file.buffer);
+  assert.equal(fields.预付款比例, '预付款小于等于30%');
+  assert.notEqual(fields.采购合同账期, '无账期');
+});
+
 test('saves separate OA drafts through the local assistant before and after a manual submit', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'oa-assistant-test-'));
   const settings = join(directory, 'settings.json');

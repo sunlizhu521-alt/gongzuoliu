@@ -6,7 +6,7 @@
 
 从 ZIP 解压整个文件夹。有 Chrome 或 Edge 时，程序优先使用已安装的浏览器。
 
-- Windows 免安装版双击 `双击启动合同OA.cmd`，程序会使用包内的 Windows 64 位 Node.js 和已准备好的依赖。
+- Windows 免安装版双击外层的 `双击启动合同OA.cmd`。首次运行会使用 Windows 自带的 `tar.exe` 解包 64 位 Node.js，程序与依赖都在 `程序文件` 文件夹内。
 - Windows 直接使用 GitHub 源码时，双击 `Start-Contract-Review.cmd`。启动器支持解压在 `runtime/windows-x64` 的便携版 Node.js，`node.exe` 和 `npm.cmd` 放在这个目录下即可。也可以使用电脑上已安装的 Node.js 22 或更新的 LTS 版本，首次启动会准备依赖。[Node.js 下载](https://nodejs.org/)
 - macOS 安装 Node.js 22 或更新的 LTS 版本后，双击 `启动合同评审.command`。[Node.js 下载](https://nodejs.org/)
 
@@ -41,6 +41,7 @@ npx playwright install chromium
 
 - 按采购主体选对应的合同章，填写 OA 显示的完整印章名称。
 - 采购合同选择「有账期」时，按合同付款触发条件和天数填写「有账期」的 OA 档位，如「票到30天」「票到60天」「票到120天」。付款条款中的验收条件、工作日和例外约定请保留在「合同详情」。
+- 合同明确约定先付全款再发货时，预填「无账期」和「预付款100%（款到发货）」。
 - 合同明确约定预付款时选择相应的 OA 比例。未明确预付款时，程序默认「预付款0%（货到付款）」。是否是内部交易合同默认「否」，属于内部交易时在 JSON 中填「是」。
 
 需要在打开浏览器前检查资料时，运行 `node contract-review.mjs --validate "local/申请资料.json"`。除已核实的 OA 默认标题外，已有不同内容的字段会提示人工处理。对于不同组织、合同性质及账期联动，按 OA 实际显示的字段和选项填写。
