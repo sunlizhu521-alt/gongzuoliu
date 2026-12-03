@@ -6,7 +6,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "oa-download": "node \"下载备货&发货OA流程/download.mjs\""
   },
   "dependencies": {
     "fflate": "0.8.2",
