@@ -8,6 +8,7 @@ const folder = $('folder');
 const groups = $('groups');
 const details = $('details');
 const confirmed = $('confirmed');
+const existingOnly = $('existing-only');
 const run = $('run');
 const status = $('status');
 const result = $('result');
@@ -180,6 +181,7 @@ function syncControls() {
   source.disabled = locked;
   groups.disabled = locked || drafts.length === 0;
   details.disabled = frozen || !active?.report;
+  existingOnly.disabled = details.disabled || active.historical;
   const awaitingChoice = bankOptions.length > 1 && !bankChoice.value;
   $('bankName').disabled = $('bankAccount').disabled = lookingUp || awaitingChoice;
   const manualBank = !lookingUp && !awaitingChoice && $('payee').value.trim() && !selectedBank();
@@ -404,6 +406,7 @@ function openGroup(index) {
   $('date-hint').textContent = '';
   $('payable-number').value = $('payable-hint').textContent = '';
   active = drafts[index] ?? null;
+  existingOnly.checked = !!active?.existingOnly;
   for (const name of fields) $(name).value = active?.values[name] ?? '';
   gross.value = '';
   confirmed.checked = false;
@@ -464,6 +467,11 @@ details.addEventListener('input', () => {
   syncControls();
 });
 confirmed.addEventListener('change', syncControls);
+existingOnly.addEventListener('change', () => {
+  active.existingOnly = existingOnly.checked;
+  confirmed.checked = false;
+  syncControls();
+});
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -472,7 +480,7 @@ form.addEventListener('submit', async event => {
   const data = new FormData();
   const bank = selectedBank();
   data.append('fields', JSON.stringify({
-    ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked,
+    ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked, existingOnly: existingOnly.checked,
     bankCode: bank?.bankCode || '', bankManual: !bank && bankChecked.checked, bankChosen: bankOptions.length > 1,
   }));
   for (const item of eligibleEntries()) {

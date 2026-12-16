@@ -441,7 +441,7 @@ async function uploadAttachments(page, origin, attachments, beforeSend) {
   return names;
 }
 
-async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress) {
+async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress, existingOnly) {
   await assertNewForm(page, origin);
   const scan = await requireOne(visible(page.locator('#oTable0_locked').getByText('发票扫描', { exact: true })), '没有找到采购明细的「发票扫描」入口。');
   await scan.click({ timeout: CONTROL_TIMEOUT });
@@ -481,7 +481,7 @@ async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, b
       throw new Error('未确认发票是否开始识别，请在当前 OA 窗口检查。');
     });
   }
-  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, payee, progress, upload, checkPicker,
+  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, payee, progress, upload, checkPicker, existingOnly,
     checkForm: () => assertNewForm(page, origin) });
 }
 
@@ -552,7 +552,7 @@ async function fillDetails(page, origin, fields, expected, payable, filled, manu
   }
 }
 
-export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable },
+export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable, existingOnly },
     onProgress = () => {}, findExpense = lookupExpense) {
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
@@ -578,7 +578,7 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   if (invoices.length) {
     progress('正在打开 OA 发票扫描窗口。');
     const expected = await startInvoiceScan(page, url.origin, invoices, invoiceDetails, fields.payee,
-      () => beforeSend('正在将缺少的发票交给 OA 发票扫描识别。'), progress);
+      () => beforeSend('正在将缺少的发票交给 OA 发票扫描识别。'), progress, existingOnly);
     filled.push('发票扫描与勾选');
     await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense);
   }

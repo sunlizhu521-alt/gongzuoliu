@@ -70,7 +70,7 @@ async function validateFields(form, findBank) {
   if ([fields.contractAmount, fields.paymentAmount].some(value => value && !amount.test(value))) throw new Error('请核对金额，填写最多两位小数。');
   if (fields.paymentAmount && Number(fields.paymentAmount) === 0) throw new Error('本次付款金额应大于零。');
   if (fields.prepayment && !['是', '否'].includes(fields.prepayment)) throw new Error('请核对是否为预付款。');
-  return { oaUrl, fields };
+  return { oaUrl, fields, existingOnly: data.existingOnly === true };
 }
 
 async function readBytes(request, limit) {

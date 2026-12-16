@@ -72,7 +72,9 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
       window.upload = () => { dialog.hidden = false; };
       dialog.querySelector('button').onclick = () => {
         window.steps.push('recognition'); dialog.hidden = true;
-        all.push(${JSON.stringify(second)}); search.value = ''; show();
+        all.push(${JSON.stringify(second)}); search.value = '';
+        for (const number of ${JSON.stringify(options.autoSelected || [])}) selected.add(number);
+        show();
       };
       document.querySelector('#choose').onclick = () => {
         window.steps.push('picker');
@@ -89,7 +91,7 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
     </script>`);
   const uploads = [];
   const run = () => completeInvoiceScan({
-    frame, page, invoiceDetails, invoices: invoiceDetails.map((_, i) => i + '.pdf'),
+    frame, page, invoiceDetails, invoices: invoiceDetails.map((_, i) => i + '.pdf'), existingOnly: options.existingOnly,
     checkPicker() {}, checkForm() {}, progress() {}, payee: first.seller,
     async upload(files) { uploads.push(files); await frame.evaluate(() => window.upload()); },
   });
@@ -97,8 +99,9 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
 }
 
 // The live OA result is a card. The success counters and invoice list arrive separately.
-async function cardFixture(t, { amount = '6.50', delayed = false, badCount = false, failure = false } = {}) {
-  const f = await fixture(t, [other], [second]);
+async function cardFixture(t, { amount = '6.50', delayed = false, badCount = false, failure = false,
+  list = [other], hidden = false, autoSelected = [] } = {}) {
+  const f = await fixture(t, list, [second], { hidden, autoSelected });
   await f.frame.evaluate(({ bill, amount, delayed, badCount, failure }) => {
     const dialog = document.querySelector('[role=dialog]');
     const ok = dialog.querySelector('button');
@@ -145,6 +148,22 @@ test('先显示录入0张，再完成查验和金额更新，两个确定各点�
   assert.deepEqual(f.uploads, [['0.pdf']]);
   assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['recognition', 'picker']);
 });
+
+for (const list of [[], [other]]) test('识别后自动勾选新票且列表不显示票号，原有行数 ' + list.length, async t => {
+  const f = await cardFixture(t, { list, hidden: true, autoSelected: [second.number] });
+  assert.deepEqual(await f.run(), new Map([[second.number, second.grossCents]]));
+  assert.deepEqual(f.uploads, [['0.pdf']]);
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['recognition', 'picker']);
+});
+
+for (const autoSelected of [[other.number], [other.number, second.number]]) {
+  test('自动勾选含同金额其他票时不确认，已选 ' + autoSelected.length + ' 张', async t => {
+    const f = await cardFixture(t, { list: [{ ...other, grossCents: second.grossCents }], hidden: true, autoSelected });
+    await assert.rejects(f.run(), /选中|勾选|核对/);
+    assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['recognition']);
+    assert.deepEqual(f.uploads, [['0.pdf']]);
+  });
+}
 
 for (const [label, options, expected] of [
   ['金额冲突', { amount: '7.50' }, /金额与本地发票不一致/],
@@ -195,6 +214,20 @@ test('will not hide a previously selected invoice with the full-number search', 
   await assert.rejects(run(), /已有发票被选中/);
   assert.deepEqual(uploads, []);
   assert.deepEqual(await steps(), []);
+});
+
+test('重跑只查已有发票，票号隐藏且只有一张时验证搜索生效后自动选中', async t => {
+  const f = await fixture(t, [first], [first], { hidden: true, existingOnly: true });
+  assert.deepEqual(await f.run(), new Map([[first.number, first.grossCents]]));
+  assert.deepEqual(f.uploads, []);
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['picker']);
+});
+
+test('重跑只查已有发票，目标缺失时不上传、不确认', async t => {
+  const f = await fixture(t, [other], [first], { existingOnly: true });
+  await assert.rejects(f.run(), /未重新录入/);
+  assert.deepEqual(f.uploads, []);
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), []);
 });
 
 test('duplicate local invoice numbers fail before any query or upload', async t => {
