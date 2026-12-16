@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
@@ -292,20 +293,56 @@ export async function startPaymentServer({
   };
 }
 
-async function openBrowser() {
-  for (const channel of ['chrome', 'msedge', undefined]) {
+function paymentProfileRoot() {
+  const app = 'OA Corporate Payment';
+  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', app);
+  if (process.platform === 'win32') return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), app);
+  return join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), app);
+}
+
+async function privateDirectory(path) {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const info = await lstat(path);
+  if (!info.isDirectory() || (process.platform !== 'win32' &&
+      (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))) {
+    throw new Error('对公付款浏览器配置目录须由当前用户独占，不能使用共享目录或链接。');
+  }
+}
+
+export async function openPaymentContext({
+  profileRoot = paymentProfileRoot(),
+  launch = (path, options) => chromium.launchPersistentContext(path, options),
+} = {}) {
+  await privateDirectory(profileRoot);
+  async function open(channel) {
+    const profile = join(profileRoot, channel ?? 'chromium');
+    await privateDirectory(profile);
     try {
-      return await chromium.launch({ channel, headless: false });
-    } catch {
-      // Try a locally installed browser before downloading the managed browser.
+      // Allow the browser's own password prompt and OS keychain. Do not restore old forms.
+      return await launch(profile, {
+        channel, headless: false, viewport: null,
+        ignoreDefaultArgs: ['--use-mock-keychain', '--password-store=basic', '--enable-automation'],
+      });
+    } catch (error) {
+      if (/ProcessSingleton|SingletonLock|opening in existing browser session|(?:profile|user data directory).*(?:in use|locked)/iu.test(error.message)) {
+        throw new Error('对公付款浏览器已打开，请回到原窗口继续，避免重复填单。', { cause: error });
+      }
+      if (!/executable doesn't exist|distribution .* is not found/iu.test(error.message)) throw error;
+      return null;
     }
+  }
+  for (const channel of ['chrome', 'msedge', undefined]) {
+    const context = await open(channel);
+    if (context) return context;
   }
   console.log('首次启动，正在安装工作流浏览器。');
   const cli = fileURLToPath(new URL('./cli.js', import.meta.resolve('playwright/package.json')));
   const installer = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
   const [code] = await once(installer, 'exit');
   if (code !== 0) throw new Error('浏览器安装未完成，请检查网络后重试。');
-  return chromium.launch({ headless: false });
+  const context = await open();
+  if (!context) throw new Error('未找到工作流浏览器，请检查 Chrome、Edge 或 Chromium 的安装。');
+  return context;
 }
 
 async function main() {
@@ -320,20 +357,20 @@ async function main() {
     process.once('SIGINT', () => void server.close());
     return;
   }
-  const browser = await openBrowser();
-  const closed = once(browser, 'disconnected');
+  const context = await openPaymentContext();
+  const closed = once(context, 'close');
   let server;
   try {
-    const context = await browser.newContext({ viewport: null });
     server = await startPaymentServer({ getContext: () => context });
     console.log('本机助手地址', new URL(server.url).origin);
-    const page = await context.newPage();
+    console.log('若 OA 需要登录，请在专用浏览器中登录。可在浏览器提示时选择保存密码。');
+    const page = context.pages().find(p => p.url() === 'about:blank') ?? await context.newPage();
     await page.goto(server.url);
-    page.once('close', () => { if (!context.pages().length) void browser.close(); });
-    process.once('SIGINT', () => void browser.close());
+    page.once('close', () => { if (!context.pages().length) void context.close(); });
+    process.once('SIGINT', () => void context.close());
     await closed;
   } finally {
-    await browser.close();
+    await context.close();
     await server?.close();
   }
 }

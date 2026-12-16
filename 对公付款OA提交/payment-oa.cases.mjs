@@ -145,7 +145,7 @@ function expenseControls(manualNumber, oldBrand) {
       </section></div>`).join('')}`;
 }
 
-function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], priorAccount = '', priorRate = '', incorrectDetail = false } = {}) {
+function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], slowBank = false, quickOnly = false, priorAccount = '', priorRate = '', incorrectDetail = false } = {}) {
   return `<!doctype html><meta charset="utf-8"><title>创建 - ${title}</title>
     <button type="button" role="tab">流程图</button><button type="button" role="tab" id="form">流程表单</button>
     <div class="wf-req-form-content" style="display:none">
@@ -159,7 +159,7 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
       <div data-fieldmark="field10980">
         <span class="ant-select-selection__choice__content"></span><button class="lookup-open">浏览</button>
         <section role="dialog" aria-label="示例－收款银行名称" hidden>
-          <input type="text" id="search">
+          <input type="text" id="search" placeholder="搜索银行名称" ${slowBank ? 'hidden' : ''}>
           ${existing ? '<button class="advanced">高级搜索</button><div hidden><span>联行号：</span><input id="code"></div>' : ''}
           <button class="query" ${existing ? 'hidden' : ''}>查询</button>
           <table hidden><thead><tr><th>银行名称</th><th>联行号</th></tr></thead><tbody>${bankOptions.map(([name, code]) =>
@@ -223,7 +223,16 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
         });
       }
       document.querySelector('.query').onclick = () => {
+        if (${quickOnly}) return;
         if (${existing} ? document.querySelector('#code').value === '012345678901' : document.querySelector('#search').value === '示例银行支行') {
+          document.querySelector('[role=dialog] table').hidden = false;
+        }
+      };
+      if (${slowBank}) document.querySelector('[data-fieldmark="field10980"] button').addEventListener('click', () => {
+        setTimeout(() => { document.querySelector('#search').hidden = false; }, 350);
+      });
+      if (${quickOnly}) document.querySelector('#search').onkeydown = event => {
+        if (event.key === 'Enter' && event.target.value === '示例银行支行') {
           document.querySelector('[role=dialog] table').hidden = false;
         }
       };
@@ -441,6 +450,29 @@ test('searches exact bank names, differentiates bank codes, preserves other rate
   assert.ok(result.manual.some(s => s.startsWith('汇率')));
   assert.equal(result.scanVerified, false);
 });
+
+for (const mode of [{ slowBank: true }, { existing: true, quickOnly: true }]) {
+  test('银行查询等待迟到的输入框或改用全名快搜 ' + JSON.stringify(mode), async t => {
+    const context = await scenario(t, mode);
+    const result = await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [] });
+    assert.ok(result.filled.includes('收款银行名称'));
+    const form = context.pages().find(p => p.url().includes('static4form/'));
+    assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}
+
+for (const codes of [['999999999999'], [fields.bankCode, fields.bankCode]]) {
+  test('同名银行行号不对或重复时不填账号、不上传 ' + codes.length, async t => {
+    const context = await scenario(t, { bankOptions: codes.map(code => [fields.bankName, code]) });
+    await assert.rejects(preparePayment(context, {
+      oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
+    }), /银行信息未核验/);
+    const form = context.pages().find(p => p.url().includes('static4form/'));
+    assert.equal(await form.locator('#field6746').inputValue(), '');
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}
 
 test('stops before upload when bank account conflicts', async t => {
   const context = await scenario(t, { priorAccount: '00006789' });

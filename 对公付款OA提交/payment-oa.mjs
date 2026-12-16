@@ -145,27 +145,64 @@ async function choose(page, field, value) {
 }
 
 // Limit searches and all confirmation actions to the opened lookup dialog.
-async function queryLookup(dialog, value, bankCode, detail) {
+async function queryLookup(dialog, value, detail = false) {
   const buttons = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
   const boxes = visible(dialog.getByRole('textbox').or(dialog.getByRole('searchbox')));
-  const advanced = visible(dialog.getByRole('button', { name: /^高级搜索$/ }));
   let input = boxes;
-  let keyword = value;
-  if (bankCode && await advanced.count() === 1) {
-    if (!await buttons.count()) await advanced.click({ timeout: CONTROL_TIMEOUT });
-    // The quick search filters names. Only the labelled advanced field accepts the clearing code.
-    const label = visible(dialog.getByText(/^(?:银行)?联行号\s*[:：]?$/)
-      .and(dialog.locator(':not(thead, thead *)')));
-    input = visible(label.locator('xpath=ancestor::*[count(.//input[not(@type="hidden")])=1][1]')
-      .locator('input:not([type=hidden])'));
-    keyword = bankCode;
-  } else if (detail && await boxes.count() > 1 && await dialog.getByRole('columnheader', { name: '费用归属部门', exact: true }).count() === 1) {
+  if (detail && await boxes.count() > 1 && await dialog.getByRole('columnheader', { name: '费用归属部门', exact: true }).count() === 1) {
     input = boxes.first();
   } else if (await boxes.count() !== 1) return;
   await requireOne(input, '查询条件不唯一');
-  await input.fill(keyword, { timeout: CONTROL_TIMEOUT });
+  await input.fill(value, { timeout: CONTROL_TIMEOUT });
   if (await buttons.count() === 1) await buttons.click({ timeout: CONTROL_TIMEOUT });
   else await input.press('Enter', { timeout: CONTROL_TIMEOUT });
+}
+
+async function bankOption(dialog, name, code) {
+  const controls = { timeout: CONTROL_TIMEOUT };
+  const boxes = visible(dialog.getByRole('textbox').or(dialog.getByRole('searchbox')));
+  const advanced = visible(dialog.getByText(/^\s*高\s*级\s*搜\s*索\s*$/));
+  const submit = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
+  const rows = visible(dialog.getByRole('row'));
+  const names = rows.filter({ has: dialog.page().getByText(name, { exact: true }) });
+  const matches = code ? names.filter({ has: dialog.page().getByText(code, { exact: true }) }) : names;
+  const waitForMatch = async timeout => {
+    const found = await matches.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false);
+    if (!found) return false;
+    await visible(dialog.locator('.ant-spin-spinning, [aria-busy="true"]')).first()
+      .waitFor({ state: 'hidden', ...controls });
+    if (await matches.count() !== 1) throw new Error('银行名称或行号无法唯一匹配');
+    return true;
+  };
+  // OA renders the dialog frame before mounting its search controls.
+  await boxes.or(advanced).or(matches).first().waitFor({ state: 'visible', timeout: 10000 })
+    .catch(() => { throw new Error('银行查询窗口未加载出查询条件'); });
+  const option = visible(matches.getByText(name, { exact: true }));
+  const quick = await boxes.count() === 1 ? boxes.first() :
+    visible(dialog.getByPlaceholder(/银行名称|关键字|关键词|快速搜索/));
+  if (code && await advanced.count() === 1) {
+    const label = visible(dialog.getByText(/^(?:收款)?(?:银行)?(?:联行号|行号)\s*[:：]?$/)
+      .and(dialog.locator(':not(thead, thead *)')));
+    if (!await label.count()) await advanced.click(controls);
+    const line = visible(label.locator('xpath=ancestor::*[count(.//input[not(@type="hidden")])=1][1]')
+      .locator('input:not([type=hidden])'));
+    await line.first().waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    if (await line.count() === 1) {
+      await line.fill(code, controls);
+      if (await submit.count() === 1) await submit.click(controls);
+      else await line.press('Enter', controls);
+      if (await waitForMatch(6500)) return option;
+      if (await line.isVisible()) await line.fill('', controls);
+    }
+  }
+  if (await quick.count() === 1) {
+    await quick.fill(name, controls);
+    await quick.press('Enter', controls);
+    if (await submit.count() === 1 && !await matches.count()) await submit.click(controls);
+  }
+  if (await waitForMatch(10000)) return option;
+  if (await names.count()) throw new Error('找到同名银行，但未匹配到维度表行号');
+  throw new Error('未查到收款银行全名，请核对 OA 银行查询结果');
 }
 
 async function detailOption(dialog, value) {
@@ -197,19 +234,12 @@ async function chooseLookup(page, field, dialogName, value, bankCode = '') {
     const exactName = dialog.getByText(value, { exact: true });
     let options = visible(dialog.locator('.wea-url').and(exactName));
     if (field.includes('_')) {
-      await queryLookup(dialog, value, '', true);
+      await queryLookup(dialog, value, true);
       options = await detailOption(dialog, value);
     } else if (field === 'field10980') {
-      await queryLookup(dialog, value, bankCode, false);
-      const rows = visible(dialog.getByRole('row').filter({ has: page.getByText(value, { exact: true }) }));
-      await requireOne(exactName.filter({ visible: true }).first(), '查不到指定的收款银行名称');
-      if (await rows.count()) {
-        const matching = bankCode ? rows.filter({ has: page.getByText(bankCode, { exact: true }) }) : rows;
-        const row = await requireOne(matching, '银行名称或行号无法唯一匹配');
-        options = visible(row.getByText(value, { exact: true }));
-      }
+      options = await bankOption(dialog, value, bankCode);
     } else if (!await options.count() && await visible(dialog.getByRole('textbox')).count() === 1) {
-      await queryLookup(dialog, value, '', false);
+      await queryLookup(dialog, value);
     }
     const option = await requireOne(options, '未找到唯一的同名选项，请在 OA 核对');
     await option.click({ timeout: CONTROL_TIMEOUT });
