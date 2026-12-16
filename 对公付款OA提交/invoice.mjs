@@ -1,5 +1,8 @@
 import { fileURLToPath } from 'node:url';
+import { unzipSync } from 'fflate';
+import { SaxesParser } from 'saxes';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { scan } from './contract-reader.mjs';
 
 const pdfPackage = import.meta.resolve('pdfjs-dist/package.json');
 const cMapUrl = fileURLToPath(new URL('./cmaps/', pdfPackage));
@@ -25,7 +28,7 @@ function unique(values, unknown) {
 }
 
 function invoiceDate(row) {
-  const match = /开票日期:([1-9]\d{3})年(\d{1,2})月(\d{1,2})日/u.exec(row);
+  const match = /(?<!原|原发票|原蓝字发票)开票日期:([1-9]\d{3})年(\d{1,2})月(\d{1,2})日/u.exec(row);
   if (!match) return '';
   const [, year, month, day] = match;
   const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
@@ -85,4 +88,85 @@ export async function readInvoice(bytes) {
   } finally {
     await task.destroy();
   }
+}
+
+function issueDate(raw) {
+  const value = raw.normalize('NFKC').trim()
+    .replace(/[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?$/u, '')
+    .replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+    .replace(/^(\d{4})([-./])(\d{1,2})\2(\d{1,2})$/, '$1年$3月$4日');
+  return /^\d{4}年\d{1,2}月\d{1,2}日$/u.test(value) ? invoiceDate('开票日期:' + value) : '';
+}
+
+export function scannedInvoiceDate(pages) {
+  const dates = [];
+  for (const page of pages) {
+    const lines = [];
+    for (const box of [...page].sort((a, b) => a.y - b.y)) {
+      const row = lines.at(-1);
+      if (row && box.y - row[0].y <= Math.max(box.h, row[0].h) * 0.6) row.push(box);
+      else lines.push([box]);
+    }
+    for (const row of lines) {
+      const text = row.sort((a, b) => a.x - b.x).map(b => b.text).join('').normalize('NFKC').replace(/\s+/gu, '');
+      for (const match of text.matchAll(/(?<!原|原发票|原蓝字发票)开票日期:?(\d{4}(?:[年./-]\d{1,2}[月./-]\d{1,2}日?|\d{4}))(?!\d)/gu)) {
+        dates.push(issueDate(match[1]));
+      }
+    }
+  }
+  return unique(dates, '');
+}
+
+function xmlIssueDates(bytes) {
+  const dates = [], path = [];
+  const parser = new SaxesParser();
+  let value = '';
+  const append = chunk => { value += chunk; };
+  parser.on('doctype', () => { throw new Error('不支持的发票格式'); });
+  parser.on('opentag', tag => {
+    const local = tag.name.split(':').at(-1);
+    path.push((local === 'CustomData' && tag.attributes.Name || local).toLowerCase());
+    value = '';
+  });
+  parser.on('text', append);
+  parser.on('cdata', append);
+  parser.on('closetag', () => {
+    const field = path.pop();
+    // Only use explicit invoice fields or the invoice's own issue timestamp.
+    const invoiceField = /^(?:invoicedate|invoiceissuedate|invoiceissuetime|kprq|开票日期)$/u.test(field);
+    const issueField = /^issue(?:date|time|datetime)$/.test(field) &&
+      /^(?:einvoice|invoice|vatinvoice|发票)$/u.test(path[0]) &&
+      path.slice(1).every(tag => /^(?:taxsupervisioninfo|header|basicinformation|invoiceinfo)$/u.test(tag));
+    if ((invoiceField || issueField) && !path.some(tag => /original|reference|原发票/.test(tag))) {
+      dates.push(issueDate(value));
+    }
+    value = '';
+  });
+  parser.write(new TextDecoder('utf-8', { fatal: true }).decode(bytes)).close();
+  return dates;
+}
+
+export async function previewInvoice(bytes, filename) {
+  const pdf = /\.pdf$/i.test(filename);
+  const result = pdf ? await readInvoice(bytes).catch(() => parseInvoiceRows([])) : parseInvoiceRows([]);
+  if (result.date) return result;
+  try {
+    if (/\.xml$/i.test(filename)) result.date = unique(xmlIssueDates(bytes), '');
+    else if (/\.ofd$/i.test(filename)) {
+      let size = 0;
+      const xml = unzipSync(bytes, { filter(entry) {
+        if (!/\.xml$/i.test(entry.name)) return false;
+        size += entry.originalSize;
+        if (size > 20 * 1024 * 1024) throw new Error('发票结构化数据过大');
+        return true;
+      } });
+      result.date = unique(Object.values(xml).flatMap(xmlIssueDates), '');
+    } else if (/\.(?:png|jpe?g)$/i.test(filename) || (pdf && new TextDecoder().decode(bytes.subarray(0, 5)) === '%PDF-')) {
+      result.date = scannedInvoiceDate(await scan(bytes));
+    }
+  } catch {
+    // Keep any verified PDF fields. An unknown date requires manual review.
+    result.date = '';
+  }
+  return result;
 }

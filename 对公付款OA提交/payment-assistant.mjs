@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
-import { readInvoice } from './invoice.mjs';
+import { previewInvoice, readInvoice } from './invoice.mjs';
 import { readContract } from './contract-reader.mjs';
 import { lookupBank } from './bank-reader.mjs';
 import { INVOICE_EXTENSION, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
@@ -147,6 +147,7 @@ export async function startPaymentServer({
     ['/', ['payment.html', 'text/html']],
     ['/payment-ui.mjs', ['payment-ui.mjs', 'text/javascript']],
     ['/payment-data.mjs', ['payment-data.mjs', 'text/javascript']],
+    ['/payment-date.mjs', ['payment-date.mjs', 'text/javascript']],
   ]);
   for (const [route, [file, mime]] of filenames) {
     filenames.set(route, [await readFile(new URL(file, import.meta.url)), mime]);
@@ -174,8 +175,10 @@ export async function startPaymentServer({
     }
     if (request.method === 'GET' && request.url === '/api/status') return send(response, 200, status);
     if (request.method === 'POST' && request.url === '/api/invoice') {
+      const name = decodeURIComponent(request.headers['x-file-name'] ?? 'invoice.pdf');
+      if (!INVOICE_EXTENSION.test(name) || /[/\\\u0000-\u001f]/u.test(name)) throw new Error('请核对发票格式。');
       const bytes = await readBytes(request, MAX_INVOICE_BYTES);
-      return send(response, 200, await readInvoice(bytes));
+      return send(response, 200, await previewInvoice(bytes, name));
     }
     if (request.method === 'POST' && request.url === '/api/bank') {
       const payee = (await readBytes(request, 1024)).toString('utf8').trim();

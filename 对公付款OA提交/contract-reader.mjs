@@ -42,7 +42,7 @@ async function textPages(bytes) {
   }
 }
 
-async function scan(bytes) {
+export async function scan(bytes) {
   if (process.platform !== 'darwin') throw new Error('扫描件需在 Mac 上使用本机文字识别。');
   const output = await new Promise((resolve, reject) => {
     const args = ['-module-cache-path', join(tmpdir(), 'oa-contract-swift-modules'), ocrSource];
@@ -135,6 +135,41 @@ function readMonths(boxes) {
   return months.filter(Boolean);
 }
 
+// Join fragments of the same printed row before looking for a deadline.
+// The checkboxes for 有账期 / 无账期 alone do not establish any number of days.
+function paymentTerm(pages) {
+  const terms = new Map();
+  for (const boxes of pages) {
+    const lines = [];
+    for (const box of boxes) {
+      if (!lines.length || !sameLine(lines.at(-1)[0], box)) lines.push([]);
+      lines.at(-1).push(box);
+    }
+    const rows = lines.map(line => line.sort((a, b) => a.x - b.x).map(b => b.text).join(''));
+    for (let i = 0; i < rows.length; i++) {
+      let text = rows[i];
+      if (!/付款方式|付款条件|结算方式|支付方式|账期|票到|收票|发票|开票|收到发景/.test(text)) continue;
+      if (/(?:方式|条件|账期|发[票景]|票到|收票|开票)(?:之日起|日起|后)?[:，,]?$/.test(text) &&
+          /^(?:\d|双方|收到|验收|开票|票到|收票|发票)/.test(rows[i + 1] || '')) text += rows[i + 1];
+      // One common scan error changes 票 to 景 within the printed invoice clause.
+      text = text.replace(/收到发景后(?=\d+个?工作日内)/g, '收到发票后');
+      if (/分期|分批付|首款|尾款|余款|质保金|月结|次月|月底|月末|预付(?:款)?(?:比例)?[:：]?[1-9]\d*%/.test(text)
+          && /付|结算|账期/.test(text)) return null;
+      const due = /(?:发票(?:到达|送达|开具|收到)?|票到|收票|开票|账期|付款方式|付款条件|结算方式|支付方式)(?:之日起|日起|后起|后)?(?:为|:|,|在)*(\d{1,3})个?(工作日|自然日|天|日)(?![历期])/gu;
+      const matches = [...text.matchAll(due)];
+      if (!matches.length) continue;
+      if (!/付[款清]|支付|付全|结算|账期|票到|^收票|^开票|^收到.*发票|^发票/.test(text)) continue;
+      if (/违约|赔偿|退换|异议|开具发票期限|逾期|补开|不得|延期|或在/.test(text)) continue;
+      if (matches.length !== 1 || [...text.matchAll(/\d+个?(?:工作日|自然日|天|日)/gu)].length !== 1) return null;
+      const [, value, unit] = matches[0];
+      const days = Number(value);
+      const workdays = unit === '工作日';
+      terms.set(`${days}/${workdays}`, { days, workdays, source: text.slice(0, 180) });
+    }
+  }
+  return terms.size === 1 ? [...terms.values()][0] : null;
+}
+
 function tableHeader(boxes, quantity) {
   const nearby = boxes.filter(b => Math.abs(b.y - quantity.y) <= 1.3 * Math.max(quantity.h, b.h));
   const at = pattern => nearby.find(b => pattern.test(b.text))?.x;
@@ -207,7 +242,7 @@ export function parseContractPages(pages) {
   } else if (totalCents !== null && rows.reduce((sum, row) => sum + row.amountCents, 0) !== totalCents) {
     warnings.push('合同明细与合计金额不一致，请按原件核对。');
   }
-  return { isContract, number, month, totalCents, rows, warnings: unique(warnings) };
+  return { isContract, number, month, totalCents, rows, term: paymentTerm(normalized), warnings: unique(warnings) };
 }
 
 export async function readContract(bytes, filename) {
@@ -216,7 +251,7 @@ export async function readContract(bytes, filename) {
     pages = await textPages(bytes).catch(() => []);
     if (pages.length && pages.every(page => page.length > 1)) {
       const result = parseContractPages(pages);
-      if (result.isContract && !result.warnings.length) return result;
+      if (result.isContract && !result.warnings.length && result.term) return result;
     }
   }
   try {
@@ -226,7 +261,9 @@ export async function readContract(bytes, filename) {
       if (!original?.length) return page;
       const text = parseContractPages([original]);
       const ocr = parseContractPages([page]);
-      return text.warnings.length < ocr.warnings.length || (!ocr.isContract && text.isContract) ? original : page;
+      const useText = text.warnings.length < ocr.warnings.length || (!ocr.isContract && text.isContract)
+        || (text.warnings.length === ocr.warnings.length && text.term && !ocr.term);
+      return useText ? original : page;
     }));
   } catch (error) {
     const result = parseContractPages(pages);

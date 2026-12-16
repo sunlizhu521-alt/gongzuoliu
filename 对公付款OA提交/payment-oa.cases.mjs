@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
 import { preparePayment } from './payment-oa.mjs';
+import { suggestPaymentDate } from './payment-date.mjs';
 
 const oaUrl = 'https://oa-payment.test/';
 const requestUrl = '/spa/workflow/static4form/index.html#/main/workflow/req?iscreate=1&workflowid=315';
@@ -189,7 +190,10 @@ function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment
       };
       const calendar = document.querySelector('.ant-calendar');
       document.querySelector('.picker-icon').onclick = () => { calendar.hidden = false; };
-      calendar.querySelector('.ant-calendar-next-month-btn').onclick = () => { calendar.querySelector('td').title = '2026-12-6'; };
+      calendar.querySelector('.ant-calendar-next-month-btn').onclick = () => {
+        const cell = calendar.querySelector('td');
+        cell.title = cell.title === '2026-11-6' ? '2026-12-6' : '2027-1-21';
+      };
       calendar.querySelector('.ant-calendar-date').onclick = event => {
         const date = event.target.parentElement.title;
         document.querySelector('.wea-date-picker .text').textContent = date;
@@ -281,6 +285,15 @@ test('fills verified controls, uploads ordinary attachments, and verifies only t
   assert.deepEqual(statuses.map(({ filesMayHaveBeenSent }) => filesMayHaveBeenSent), [false, false, true, true, true, true, true]);
   assert.deepEqual(result.attachmentNames, ['合同.pdf', '入库单.pdf', '发票1.pdf', '发票2.pdf']);
   assert.equal(result.scanStarted, true);
+});
+
+test('fills and verifies the computed payment date across the year boundary', async t => {
+  const context = await scenario(t);
+  const { date } = suggestPaymentDate([{ date: '2026-12-09' }], [{ term: { days: 30, workdays: true } }]);
+  const result = await preparePayment(context, { oaUrl, fields: { ...fields, date }, invoices: [], attachments: [] });
+  const form = context.pages().find(page => page.url().includes('static4form/'));
+  assert.ok(result.filled.includes('要求付款日期'));
+  assert.equal(await form.locator('#field6733').inputValue(), '2027-1-21');
 });
 
 test('closes an ambiguous lookup and preserves existing optional values', async t => {

@@ -24,6 +24,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
     }),
     parseContract: async () => ({
       isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [],
+      term: { days: 30, workdays: true, source: '收到发票后30个工作日内付款' },
       rows: [{ code: '001', unit: '个', quantity: '7', amountCents: 2100 }],
     }),
   });
@@ -41,7 +42,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
     const folder = join(dir, name);
     await mkdir(folder);
     await writeFile(join(folder, '合同.pdf'), 'sample');
-    await writeFile(join(folder, '发票.xml'), 'invoice');
+    await writeFile(join(folder, '发票.xml'), '<Invoice><InvoiceDate>2026-12-09</InvoiceDate></Invoice>');
     await at('folder').setInputFiles(folder);
     await wait('order', 'SAMPLE20261201');
   };
@@ -50,6 +51,8 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await wait('bankAccount', primary.bankAccount);
   assert.ok(await at('confirmed').isDisabled());
   await load('待处理');
+  await wait('date', '2027-01-21');
+  assert.match(await at('date-hint').innerText(), /2026-12-09 \+ 30 个工作日 = 2027-01-21/);
   assert.equal(await at('exchangeRate').inputValue(), '1');
   assert.equal(await at('notes').inputValue(), '12月合同，共1个物料编码，总数量7个，总金额21.00元。');
   await page.locator('details summary').click();
@@ -62,8 +65,17 @@ test('folder preview, contract edits, account choices and confirmation stay with
   const include = page.getByRole('checkbox', { name: '纳入 合同.pdf' });
   await include.uncheck();
   await wait('contractAmount', '');
+  assert.equal(await at('date').inputValue(), '');
   await include.check();
   await wait('contractAmount', '21.00');
+  await wait('date', '2027-01-21');
+  await at('date').fill('2027-01-19');
+  await include.uncheck();
+  await wait('contractAmount', '');
+  await include.check();
+  await wait('contractAmount', '21.00');
+  assert.equal(await at('date').inputValue(), '2027-01-19');
+  assert.match(await at('date-hint').innerText(), /保留手填日期/);
   assert.equal(await at('notes').inputValue(), '人工复核的说明');
   await at('oaUrl').fill('https://oa.example.invalid/');
   await at('payee').fill('甲');
@@ -92,5 +104,6 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(calls[0].fields.payee, '乙');
   assert.equal(calls[0].fields.notes, '人工复核的说明');
   assert.equal(calls[0].fields.order, 'SAMPLE-NEW');
+  assert.equal(calls[0].fields.date, '2027-01-19');
   assert.deepEqual(errors, []);
 });

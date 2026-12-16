@@ -1,3 +1,5 @@
+import { suggestPaymentDate } from './payment-date.mjs';
+
 export const INVOICE_EXTENSION = /\.(?:pdf|ofd|xml|png|jpe?g)$/i;
 export const MAX_INVOICE_BYTES = 20 * 1024 * 1024;
 export const MAX_PAYMENT_BYTES = 64 * 1024 * 1024;
@@ -152,7 +154,7 @@ export async function inspectGroup(group, readInvoice, readContract) {
     if (kind !== 'invoice') continue;
     if (!INVOICE_EXTENSION.test(file.name)) entry.issue = '此格式无法在票夹识别';
     if (file.size > MAX_INVOICE_BYTES) entry.issue = '发票超过 20 MiB';
-    if (!entry.issue && /\.pdf$/i.test(file.name)) {
+    if (!entry.issue) {
       try {
         entry.invoice = await readInvoice(file);
       } catch {
@@ -177,12 +179,13 @@ export async function inspectGroup(group, readInvoice, readContract) {
   if (invoices.some(invoice => invoice?.seller) && !seller) warnings.push('发票销方不一致，请按收款单位分别准备。');
   if (invoices.some(invoice => invoice?.buyer) && !buyer) warnings.push('发票购方不一致，请核对业务所属公司。');
   const contracts = files.filter(entry => entry.kind === 'contract' && !entry.duplicateOf);
+  const paymentDate = suggestPaymentDate(invoices, contracts.map(entry => entry.contract));
   const contract = summarizeContracts(contracts.map(entry => entry.contract || { rows: [] }));
   warnings.push(...contract.warnings);
   if (contract.contractAmount && Number.isSafeInteger(total) && contract.contractAmount !== formatCents(total)) {
     warnings.push(`合同金额 ${contract.contractAmount} 元与发票价税合计 ${formatCents(total)} 元不一致，请核对附件和本次付款金额。`);
   }
   return {
-    ...group, files, grossCents: Number.isSafeInteger(total) ? total : null, seller, buyer, warnings, contract,
+    ...group, files, grossCents: Number.isSafeInteger(total) ? total : null, seller, buyer, warnings, contract, paymentDate,
   };
 }

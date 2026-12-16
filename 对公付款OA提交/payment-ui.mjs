@@ -1,4 +1,5 @@
 import { formatCents, groupFiles, INVOICE_EXTENSION, inspectGroup, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
+import { termLabel } from './payment-date.mjs';
 
 const $ = id => document.getElementById(id);
 const form = $('payment-form');
@@ -63,7 +64,7 @@ async function api(path, options = {}) {
 
 function readInvoice(file) {
   if (!invoiceReads.has(file)) {
-    const job = api('/api/invoice', { method: 'POST', body: file, headers: { 'Content-Type': 'application/pdf' } })
+    const job = api('/api/invoice', { method: 'POST', body: file, headers: { 'x-file-name': encodeURIComponent(file.name) } })
       .catch(error => {
         invoiceReads.delete(file);
         throw error;
@@ -241,10 +242,11 @@ function invoiceInfo(item) {
   return info.filter(Boolean).join(' / ');
 }
 
-function contractInfo(draft, { contract: { number, month, totalCents, rows }, file }) {
+function contractInfo(draft, { contract: { number, month, totalCents, rows, term }, file }) {
   const details = element('details');
   const amount = Number.isSafeInteger(totalCents) ? formatCents(totalCents) + ' 元' : '金额待核对';
-  details.append(element('summary', [number || '编号待核对', month || '月份待核对', amount].join(' · ')));
+  details.append(element('summary', [number || '编号待核对', month || '月份待核对', amount, termLabel(term)].join(' · ')));
+  if (term?.source) details.append(element('p', term.source));
   const code = element('input');
   code.value = number;
   code.placeholder = '合同编号';
@@ -318,14 +320,22 @@ function renderFiles(draft) {
   fileTable.hidden = rows.length === 0;
 }
 
+function showDateHint(paymentDate) {
+  const hint = $('date-hint');
+  const manual = $('date').value && $('date').value !== paymentDate.date;
+  hint.textContent = (manual ? '已保留手填日期。' : '') + paymentDate.hint;
+  hint.classList.toggle('issue', !paymentDate.date || Boolean(manual));
+}
+
 function fillSuggestions(draft, report) {
   const { order, contractAmount, notes } = report.contract;
-  const suggestions = { payee: report.seller || '', company: report.buyer || '', order, contractAmount, notes };
+  const suggestions = { payee: report.seller || '', company: report.buyer || '', order, contractAmount, notes, date: report.paymentDate.date };
   for (const [name, value] of Object.entries(suggestions)) {
     const input = $(name);
     if (input.value === (draft.suggestions[name] ?? '')) input.value = value;
   }
   draft.suggestions = suggestions;
+  showDateHint(report.paymentDate);
   matchBank({ preserve: true });
   gross.value = Number.isSafeInteger(report.grossCents) ? formatCents(report.grossCents) : '';
 }
@@ -378,6 +388,7 @@ function openGroup(index) {
   $('bank-choices').hidden = true;
   bankChecked.checked = false;
   if (active) active.values = captureFields();
+  $('date-hint').textContent = '';
   active = drafts[index] ?? null;
   for (const name of fields) $(name).value = active?.values[name] ?? '';
   gross.value = '';
@@ -412,6 +423,7 @@ folder.addEventListener('change', () => {
 });
 
 groups.addEventListener('change', () => openGroup(Number(groups.value)));
+$('date').addEventListener('input', () => showDateHint(active.report.paymentDate));
 $('payee').addEventListener('input', () => matchBank({ debounce: true }));
 $('refresh-bank').addEventListener('click', () => matchBank());
 bankChoice.addEventListener('change', () => {

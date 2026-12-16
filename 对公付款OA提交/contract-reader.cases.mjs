@@ -27,7 +27,7 @@ test('同一合同跨页，签署日期优先，不把换行名称、SKU 或交�
       { code: '00002', unit: '件', quantity: '3.5', amountCents: 438 },
       { code: '/', unit: '套', quantity: '2', amountCents: 120000 },
     ],
-    warnings: [],
+    term: null, warnings: [],
   });
 });
 

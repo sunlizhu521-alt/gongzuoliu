@@ -168,7 +168,8 @@
           </div>
           <div class="field">
             <label for="date">要求付款日期</label>
-            <input id="date" name="date" placeholder="YYYY-MM-DD" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}">
+            <input id="date" name="date" placeholder="YYYY-MM-DD" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" aria-describedby="date-hint">
+            <p class="hint" id="date-hint" role="status">按开票日期和合同账期推算。</p>
           </div>
           <div class="field">
             <label for="order">合同/订单号</label>
