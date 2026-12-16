@@ -75,6 +75,7 @@ function recognitionFailed(text) {
 }
 
 async function recognition({ frame, invoices, invoiceDetails, checkPicker }) {
+  let readyText = '';
   const result = await waitUntil(async () => {
     await checkPicker();
     const dialogs = frame.locator('[role=dialog], .ant-modal-content, .el-dialog').filter({ visible: true });
@@ -84,22 +85,38 @@ async function recognition({ frame, invoices, invoiceDetails, checkPicker }) {
     if (recognitionFailed(text) || (await errors.allInnerTexts()).some(recognitionFailed)) {
       throw new Error('票夹报告识别失败、重复或异常，请核对本次发票。');
     }
-    const message = text.replace(/\s/g, '');
+    const message = compact(text);
     if (!/(?:识别|录入|查验|导入)(?:全部|已)?(?:完成|成功|结束)|成功(?:识别|录入|导入)|识别结果.*成功/.test(message) ||
-        /识别中|正在识别|待识别|已选\d+条/.test(message)) return;
-    const count = /成功(?:识别|录入|导入)?[:：]?(\d+)(?:张|条|份|个|[，,。])/.exec(message);
-    if (count && Number(count[1]) !== invoices.length) throw new Error('票夹识别成功数量与上传数量不一致，请人工核对。');
+        /识别中|正在识别|待识别|正在查验|查验中|已选\d+条/.test(message)) return;
+    // The counters initially show zero. Verification is a second stage for the same tickets.
+    const entered = /(?:成功(?:识别|录入|导入)|(?:识别|录入|导入)成功|(?<!查验)成功):?(\d+)(?:张|条|份|个|[,。])/.exec(message);
+    const verified = /查验成功:?(\d+)(?:张|条|份|个|[,。])/.exec(message);
+    const counts = [entered, verified].filter(Boolean).map(match => Number(match[1]));
+    if (counts.some(n => n > invoices.length)) throw new Error('票夹识别成功数量超过上传数量，请人工核对。');
+    if (counts.some(n => n < invoices.length) || (message.includes('查验成功') && !verified)) return;
+    const cards = [];
+    if (message.includes('发票号码:') || /成功录入\d+张发票/.test(message) && verified) {
+      for (const part of message.split('发票号码:').slice(1)) {
+        const number = /^(\d{20})(?!\d)/.exec(part)?.[1];
+        const amount = /发票金额:([¥\d,.-]+元?)/.exec(part)?.[1];
+        const grossCents = amount ? money(amount) : null;
+        if (!number || grossCents === null || !part.includes('识别成功')) return;
+        cards.push({ number, grossCents });
+      }
+      if (cards.length < invoices.length) return;
+    }
     const button = confirm(scope);
     if (await button.count() !== 1 || !await button.isEnabled({ timeout })) return;
-    return { scope, button, text };
-  }, '未能核验票夹识别成功提示，请在当前窗口检查。', 90000);
+    if (readyText !== text) { readyText = text; return; }
+    return { scope, button, text, cards };
+  }, '票夹录入或查验数量未就绪，请在当前窗口核对，勿重复上传。', 90000);
 
   const local = invoices.map((_, i) => invoiceDetails[i]).filter(item => item?.number);
   const ids = numbers(result.text);
   if (ids.length && (ids.length !== invoices.length || local.some(item => !ids.includes(item.number)))) {
     throw new Error('识别结果中的发票号码与本次上传不一致。');
   }
-  const records = (await tickets(result.scope)).filter(row => row.number);
+  const records = result.cards.length ? result.cards : (await tickets(result.scope)).filter(row => row.number);
   const expected = new Map();
   for (const { number, grossCents } of local) {
     if (!/^\d{20}$/.test(number) || expected.has(number)) throw new Error('发票号码重复或格式无法核验。');
@@ -121,7 +138,14 @@ async function recognition({ frame, invoices, invoiceDetails, checkPicker }) {
     throw new Error('未取得本次全部发票的完整票号和金额，请在票夹人工核对。');
   }
   await checkPicker();
-  await result.button.press('Space', { timeout });
+  if (await result.scope.innerText({ timeout }) !== result.text) throw new Error('票夹识别结果已变化，请核对。');
+  await result.button.click({ timeout });
+  await waitUntil(async () => {
+    await checkPicker();
+    if (await loading(frame).count() || await frame.getByRole('dialog').filter({ visible: true }).count()) return;
+    const state = await summary(frame);
+    return state.count !== null && (state.empty || (await tickets(frame, true)).length > 0);
+  }, '已确认识别，票夹列表尚未就绪，请核对，勿重复上传。', 15000);
   return expected;
 }
 
@@ -209,7 +233,7 @@ async function summary(frame) {
 }
 
 // Search before importing. A missing/late result is never proof of absence.
-async function lookup({ frame, checkPicker, payee }, item) {
+async function lookup({ frame, checkPicker, payee }, item, afterImport = false) {
   await checkPicker();
   const search = searchBox(frame);
   const busy = loading(frame);
@@ -233,6 +257,7 @@ async function lookup({ frame, checkPicker, payee }, item) {
     const state = await summary(frame);
     if (state.count !== 0 || rows.some(r => r.checked)) throw new Error('票夹已有发票被选中，请人工核对。');
     if (!rows.length && state.empty && !await tableRows(frame).count()) {
+      if (afterImport) return;
       if (before.some(row => row.number === number)) throw new Error('票夹搜索前后结果冲突，请人工核对。');
       emptySince ||= Date.now();
       if (Date.now() - emptySince >= 600) return { absent: true, hadRows: before.length > 0 };
@@ -258,7 +283,7 @@ async function lookup({ frame, checkPicker, payee }, item) {
     }
     checkTicket(row, item, payee);
     return { found: true };
-  }, '未能确认票夹完整票号搜索结果，请人工核对，勿重复上传。');
+  }, '未能确认票夹完整票号搜索结果，请人工核对，勿重复上传。', afterImport ? 15000 : timeout);
 }
 
 async function selectTickets({ frame, checkPicker, invoiceDetails, payee }, expected, searched) {
@@ -337,16 +362,18 @@ async function selectTickets({ frame, checkPicker, invoiceDetails, payee }, expe
     }, '未能核验目标发票的勾选状态。');
     checkSelected(state);
   }
-  const final = await read();
-  checkSelected(final);
   const sum = [...expected.values()].reduce((a, b) => a + b, 0);
-  if (final.count !== expected.size || !Number.isSafeInteger(sum) || final.total !== sum) {
-    throw new Error('票夹勾选张数或总金额无法核对，请在当前窗口检查。');
-  }
+  await waitUntil(async () => {
+    await checkPicker();
+    if (await loading(frame).count()) return;
+    const final = await read();
+    checkSelected(final);
+    return final.count === expected.size && Number.isSafeInteger(sum) && final.total === sum;
+  }, '票夹勾选张数或总金额无法核对，请在当前窗口检查。');
   await checkPicker();
   const button = confirm(frame);
   if (await button.count() !== 1 || await frame.getByRole('dialog').count()) throw new Error('无法确认唯一的票夹确定按钮。');
-  await button.press('Space', { timeout });
+  await button.click({ timeout });
 }
 
 async function verifyDetails({ page, checkForm }, expected) {
@@ -417,8 +444,7 @@ export async function completeInvoiceScan(context) {
       if (expected.has(number)) throw new Error('新识别发票与已有发票号码重复。');
       const item = details.find(d => d?.number === number);
       if (searchable && item && !(await tickets(frame, true)).some(r => r.number === number)) {
-        const result = await lookup(context, { ...item, grossCents: amount });
-        if (result.absent) throw new Error('识别成功但票夹无此发票，请人工核对，勿重复上传。');
+        const result = await lookup(context, { ...item, grossCents: amount }, true);
         if (result.searched) searched.set(number, result.searched);
       }
       expected.set(number, amount);

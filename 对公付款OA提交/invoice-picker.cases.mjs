@@ -93,8 +93,69 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
     checkPicker() {}, checkForm() {}, progress() {}, payee: first.seller,
     async upload(files) { uploads.push(files); await frame.evaluate(() => window.upload()); },
   });
-  return { run, uploads, steps: () => frame.evaluate(() => window.steps) };
+  return { run, uploads, frame, steps: () => frame.evaluate(() => window.steps) };
 }
+
+// The live OA result is a card. The success counters and invoice list arrive separately.
+async function cardFixture(t, { amount = '6.50', delayed = false, badCount = false, failure = false } = {}) {
+  const f = await fixture(t, [other], [second]);
+  await f.frame.evaluate(({ bill, amount, delayed, badCount, failure }) => {
+    const dialog = document.querySelector('[role=dialog]');
+    const ok = dialog.querySelector('button');
+    dialog.innerHTML = '<p></p><div></div><button>编辑</button>';
+    dialog.append(ok);
+    dialog.insertAdjacentHTML('beforeend', '<button>取消</button>');
+    const update = (added, verified) => {
+      dialog.querySelector('p').innerText = '成功录入 ' + added + ' 张发票，失败 ' + Number(failure) +
+        ' 张，查验成功 ' + verified + ' 张，异常 0 张';
+      dialog.querySelector('div').innerText = added ? '发票类型：电子发票（增值税专用发票）\n发票代码：-\n发票号码：' +
+        bill.number + '\n发票金额：' + amount + '\n识别成功' : '';
+    };
+    const accept = ok.onclick;
+    ok.onclick = () => {
+      if (!dialog.innerText.includes('查验成功 1 张')) window.steps.push('premature');
+      if (!delayed) return accept();
+      setTimeout(() => {
+        accept();
+        const summary = document.querySelector('#summary');
+        for (const box of document.querySelectorAll('.el-table__fixed-body-wrapper input')) {
+          const change = box.onchange;
+          box.onchange = () => {
+            change();
+            summary.textContent = '已选1条 总金额 ￥0.00';
+            setTimeout(change, 450);
+          };
+        }
+      }, 900);
+    };
+    window.upload = () => {
+      dialog.hidden = false;
+      if (!delayed) return update(badCount ? 2 : 1, 1);
+      update(0, 0);
+      setTimeout(() => update(1, 0), 450);
+      setTimeout(() => update(1, 1), 950);
+    };
+  }, { bill: second, amount, delayed, badCount, failure });
+  return f;
+}
+
+test('先显示录入0张，再完成查验和金额更新，两个确定各点一次，原票只上传一次', async t => {
+  const f = await cardFixture(t, { delayed: true });
+  assert.deepEqual(await f.run(), new Map([[second.number, second.grossCents]]));
+  assert.deepEqual(f.uploads, [['0.pdf']]);
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['recognition', 'picker']);
+});
+
+for (const [label, options, expected] of [
+  ['金额冲突', { amount: '7.50' }, /金额与本地发票不一致/],
+  ['数量超出', { badCount: true }, /数量/],
+  ['失败张数非零', { failure: true }, /识别失败/],
+]) test('卡片' + label + '时不点确定', async t => {
+  const f = await cardFixture(t, options);
+  await assert.rejects(f.run(), expected);
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), []);
+  assert.deepEqual(f.uploads, [['0.pdf']]);
+});
 
 for (const hidden of [false, true]) {
   test('reuses a unique full-number result with frozen checkbox and separate headers, hidden=' + hidden, async t => {
