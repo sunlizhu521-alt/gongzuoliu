@@ -115,17 +115,13 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(await at('bankName').inputValue(), '');
   await at('bank-choice').selectOption('1');
   assert.equal(await at('bankAccount').inputValue(), other.bankAccount);
-  assert.equal(await at('existing-only').isChecked(), false);
   await at('confirmed').check();
-  await at('existing-only').check();
-  assert.equal(await at('confirmed').isChecked(), false);
-  await at('confirmed').check();
+  assert.equal(await page.getByRole('checkbox', { name: /仅勾选票夹已有发票/ }).count(), 0);
   await at('run').click();
   await page.getByText(/已勾选并核对 1 张发票/).waitFor();
   await second.reload();
   await second.getByText(/已勾选并核对 1 张发票/).waitFor();
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].existingOnly, true);
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
   assert.equal(calls[0].fields.bankCode, other.bankCode);
   assert.equal(calls[0].fields.payee, '乙');

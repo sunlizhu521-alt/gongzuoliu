@@ -362,6 +362,7 @@ test('fills verified controls, uploads ordinary attachments, and verifies only t
   assert.deepEqual(await form.locator('[data-fieldmark^="field10270_"]').allTextContents(), [invoiceDetails[1].number, invoiceDetails[0].number]);
   assert.equal(result.invoiceCount, 2);
   assert.equal(result.scanVerified, true);
+  assert.deepEqual(result.invoiceReceipts, ['新录入 2 张，引用已有 0 张', '尾号 11111，142.50 元', '尾号 22222，475.00 元']);
   assert.equal(await form.locator('[data-fieldmark="field8323"] [role="combobox"]').textContent(), '货品采购付款');
   assert.equal(await form.locator('[data-fieldmark="field6741"] [role="combobox"]').textContent(), '是');
   for (const label of ['业务所属公司', '币种', '是否为预付款', '要求付款日期']) {
@@ -503,6 +504,7 @@ for (const preserve of [false, true]) {
     const frame = form.frames().find(frame => frame.url() === trustedScanner);
     assert.deepEqual(await frame.evaluate(() => window.scans), []);
     assert.deepEqual(await frame.evaluate(() => window.steps), ['picker']);
+    assert.deepEqual(result.invoiceReceipts, ['新录入 0 张，引用已有 1 张', '尾号 11111，142.50 元']);
     assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 2 });
     assert.ok(await form.locator('#field6747').isEditable());
     assert.ok(result.filled.includes('付款金额已核对'));

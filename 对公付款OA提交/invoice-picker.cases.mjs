@@ -66,6 +66,7 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
       search.onkeydown = e => {
         if (e.key !== 'Enter') return;
         window.steps.push('search:' + search.value);
+        if (${!!options.clearOnSearch}) selected.clear();
         show();
       };
       show();
@@ -91,7 +92,7 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
     </script>`);
   const uploads = [];
   const run = () => completeInvoiceScan({
-    frame, page, invoiceDetails, invoices: invoiceDetails.map((_, i) => i + '.pdf'), existingOnly: options.existingOnly,
+    frame, page, invoiceDetails, invoices: invoiceDetails.map((_, i) => i + '.pdf'),
     checkPicker() {}, checkForm() {}, progress() {}, payee: first.seller,
     async upload(files) { uploads.push(files); await frame.evaluate(() => window.upload()); },
   });
@@ -100,8 +101,8 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
 
 // The live OA result is a card. The success counters and invoice list arrive separately.
 async function cardFixture(t, { amount = '6.50', delayed = false, badCount = false, failure = false,
-  list = [other], hidden = false, autoSelected = [] } = {}) {
-  const f = await fixture(t, list, [second], { hidden, autoSelected });
+  list = [other], hidden = false, autoSelected = [], clearOnSearch = false } = {}) {
+  const f = await fixture(t, list, [second], { hidden, autoSelected, clearOnSearch });
   await f.frame.evaluate(({ bill, amount, delayed, badCount, failure }) => {
     const dialog = document.querySelector('[role=dialog]');
     const ok = dialog.querySelector('button');
@@ -216,18 +217,27 @@ test('will not hide a previously selected invoice with the full-number search', 
   assert.deepEqual(await steps(), []);
 });
 
-test('重跑只查已有发票，票号隐藏且只有一张时验证搜索生效后自动选中', async t => {
-  const f = await fixture(t, [first], [first], { hidden: true, existingOnly: true });
+test('重跑复用已有发票，票号隐藏且只有一张时验证搜索生效后自动选中', async t => {
+  const f = await fixture(t, [first], [first], { hidden: true });
   assert.deepEqual(await f.run(), new Map([[first.number, first.grossCents]]));
   assert.deepEqual(f.uploads, []);
   assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['picker']);
 });
 
-test('重跑只查已有发票，目标缺失时不上传、不确认', async t => {
-  const f = await fixture(t, [other], [first], { existingOnly: true });
-  await assert.rejects(f.run(), /未重新录入/);
-  assert.deepEqual(f.uploads, []);
-  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), []);
+for (const list of [[], [{ ...other, date: '2026-08-04', grossCents: 20000 }]]) {
+  test('缺票录入后搜索清空自动勾选，重新选中并确定引用，原有行数 ' + list.length, async t => {
+    const f = await cardFixture(t, { list, hidden: true, autoSelected: [second.number], clearOnSearch: true });
+    assert.deepEqual(await f.run(), new Map([[second.number, second.grossCents]]));
+    assert.deepEqual(f.uploads, [['0.pdf']]);
+    assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['recognition', 'picker']);
+  });
+}
+
+test('同一家供应商有其他金额的旧票，查无本单时只录入并引用新票', async t => {
+  const f = await cardFixture(t, { list: [{ ...other, date: '2026-08-04', grossCents: 20000 }], hidden: true });
+  assert.deepEqual(await f.run(), new Map([[second.number, second.grossCents]]));
+  assert.deepEqual(f.uploads, [['0.pdf']]);
+  assert.deepEqual(await f.steps(), ['search:' + second.number, 'search:', 'recognition', 'search:' + second.number, 'picker']);
 });
 
 test('duplicate local invoice numbers fail before any query or upload', async t => {

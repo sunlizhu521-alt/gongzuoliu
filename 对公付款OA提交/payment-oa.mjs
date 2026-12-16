@@ -441,7 +441,7 @@ async function uploadAttachments(page, origin, attachments, beforeSend) {
   return names;
 }
 
-async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress, existingOnly) {
+async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress) {
   await assertNewForm(page, origin);
   const scan = await requireOne(visible(page.locator('#oTable0_locked').getByText('发票扫描', { exact: true })), '没有找到采购明细的「发票扫描」入口。');
   await scan.click({ timeout: CONTROL_TIMEOUT });
@@ -471,7 +471,7 @@ async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, b
     await input.first().waitFor({ state: 'attached', timeout: CONTROL_TIMEOUT }).catch(() => { throw new Error('发票录入窗口未显示文件入口。'); });
     if (await input.count() !== 1) throw new Error('没有找到唯一的发票录入入口。');
     await checkPicker();
-    beforeSend();
+    beforeSend(missing.length);
     await input.setInputFiles(missing, { timeout: CONTROL_TIMEOUT }).catch(() => {
       throw new Error('未确认发票文件录入结果，请在当前 OA 窗口检查。');
     });
@@ -481,7 +481,7 @@ async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, b
       throw new Error('未确认发票是否开始识别，请在当前 OA 窗口检查。');
     });
   }
-  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, payee, progress, upload, checkPicker, existingOnly,
+  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, payee, progress, upload, checkPicker,
     checkForm: () => assertNewForm(page, origin) });
 }
 
@@ -552,7 +552,7 @@ async function fillDetails(page, origin, fields, expected, payable, filled, manu
   }
 }
 
-export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable, existingOnly },
+export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable },
     onProgress = () => {}, findExpense = lookupExpense) {
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
@@ -575,10 +575,17 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   if (!filled.includes('费用类型')) throw new Error('费用类型未确认为「货品采购付款」，请在当前 OA 表单核对。');
   const attachmentNames = await uploadAttachments(page, url.origin, attachments,
     () => beforeSend('正在上传普通附件。'));
+  let imported = 0;
+  const invoiceReceipts = [];
   if (invoices.length) {
     progress('正在打开 OA 发票扫描窗口。');
     const expected = await startInvoiceScan(page, url.origin, invoices, invoiceDetails, fields.payee,
-      () => beforeSend('正在将缺少的发票交给 OA 发票扫描识别。'), progress, existingOnly);
+      count => {
+        imported = count;
+        beforeSend('正在将缺少的发票交给 OA 发票扫描识别。');
+      }, progress);
+    invoiceReceipts.push(`新录入 ${imported} 张，引用已有 ${expected.size - imported} 张`);
+    for (const [number, amount] of expected) invoiceReceipts.push(`尾号 ${number.slice(-5)}，${formatCents(amount)} 元`);
     filled.push('发票扫描与勾选');
     await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense);
   }
@@ -590,7 +597,7 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   await page.bringToFront();
   return {
     filled, manual, attachmentNames, scanStarted: invoices.length > 0,
-    scanVerified: invoices.length > 0, invoiceCount: invoices.length,
+    scanVerified: invoices.length > 0, invoiceCount: invoices.length, invoiceReceipts,
     message: `已停在 OA 页面，未保存、未提交。已核对 ${invoices.length} 张发票，请复核下列内容。`,
   };
 }

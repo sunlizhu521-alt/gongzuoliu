@@ -224,13 +224,9 @@
 
       <section class="panel" aria-label="运行确认">
         <p class="hint" style="margin-bottom:12px">应付单只在本机取号，不随普通附件上传。费用归属参考同一申请人、公司和收款单位的归档记录，记录不足或不一致时请在 OA 手填。</p>
-        <label class="confirm" for="existing-only" style="margin-bottom:10px">
-          <input id="existing-only" type="checkbox" disabled>
-          <span>仅勾选票夹已有发票（重跑时可选）。找不到就暂停，不重新录入。发票原件仍随普通附件上传。</span>
-        </label>
         <label class="confirm" for="confirmed">
           <input id="confirmed" name="confirmed" type="checkbox" required disabled>
-          <span>我已核对本单尚未提交，允许把资料上传至公司 OA。助手在我的票夹（inc.mypiaojia.com）自动匹配并勾选发票，默认只录入缺少的票。填完停在 OA，不保存、不提交。</span>
+          <span>我已核对本单尚未提交，允许把资料上传至公司 OA。助手先在我的票夹（inc.mypiaojia.com）按票号查找本单发票，缺票时自动录入并确认识别结果，再勾选对应发票并确定引用。填完停在 OA，不保存、不提交。</span>
         </label>
         <div class="actions">
           <p id="status" role="status">正在连接本机助手…</p>
