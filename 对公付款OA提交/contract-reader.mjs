@@ -1,0 +1,236 @@
+import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+
+const pdfPackage = import.meta.resolve('pdfjs-dist/package.json');
+const ocrSource = fileURLToPath(new URL('./contract-ocr.swift', import.meta.url));
+const clean = value => value.normalize('NFKC').replace(/[\s\u0000]/gu, '');
+const unique = values => [...new Set(values)];
+const totalLabel = /^(?:(?:[含合]税运?|价税|合同)?合计|合同(?:总金额|金额|总价))(?:\(|:|$)/u;
+const numberLabel = /合同[编編](?:[号码][:,]?|[:，])/u;
+
+async function textPages(bytes) {
+  const task = getDocument({
+    data: Uint8Array.from(bytes), verbosity: 0, isEvalSupported: false, useWasm: false,
+    cMapUrl: fileURLToPath(new URL('./cmaps/', pdfPackage)),
+    standardFontDataUrl: fileURLToPath(new URL('./standard_fonts/', pdfPackage)),
+  });
+  try {
+    const pdf = await task.promise;
+    const pages = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const { items } = await page.getTextContent();
+      const view = page.getViewport({ scale: 1 });
+      const boxes = [];
+      for (const item of items) {
+        if (!item.str?.trim()) continue;
+        const [x, y] = view.convertToViewportPoint(item.transform[4], item.transform[5]);
+        boxes.push({
+          text: item.str, x: (x + item.width / 2) / view.width, w: item.width / view.width,
+          y: (y - item.height / 2) / view.height, h: item.height / view.height,
+        });
+      }
+      pages.push(boxes);
+      page.cleanup();
+    }
+    return pages;
+  } finally {
+    await task.destroy();
+  }
+}
+
+async function scan(bytes) {
+  if (process.platform !== 'darwin') throw new Error('扫描件需在 Mac 上使用本机文字识别。');
+  const output = await new Promise((resolve, reject) => {
+    const args = ['-module-cache-path', join(tmpdir(), 'oa-contract-swift-modules'), ocrSource];
+    const child = execFile('/usr/bin/swift', args, { timeout: 120_000, maxBuffer: 12 * 1024 * 1024 },
+      (error, result) => error ? reject(new Error('本机识别失败，请核实文件清晰度和 Swift 环境。')) : resolve(result));
+    // The process may have exited before it could consume all input.
+    child.stdin.on('error', () => {});
+    child.stdin.end(bytes);
+  });
+  return JSON.parse(output);
+}
+
+function decimal(text) {
+  const digits = /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/u;
+  return digits.test(text) ? text.replaceAll(',', '') : '';
+}
+
+function cents(text) {
+  const value = decimal(text.replace(/^(?:人民币)?(?:小写:?)?¥?/u, '').replace(/元$/u, ''));
+  if (!value || !/^\d+(?:\.\d{1,2}0*)?$/u.test(value)) return null;
+  const [whole, fraction = ''] = value.split('.');
+  const result = Number(whole + fraction.padEnd(2, '0').slice(0, 2));
+  return Number.isSafeInteger(result) ? result : null;
+}
+
+function rowTotal(quantity, price) {
+  const places = value => value.split('.')[1]?.length ?? 0;
+  const scale = 10n ** BigInt(places(quantity) + places(price));
+  const product = BigInt(quantity.replace('.', '')) * BigInt(price.replace('.', ''));
+  return Number((100n * product + scale / 2n) / scale);
+}
+
+function sameLine(a, b) {
+  return Math.abs(a.y - b.y) <= 0.8 * Math.max(a.h, b.h, 0.003);
+}
+
+function dateMonth(year, month, day = '1') {
+  const iso = year + '-' + month.padStart(2, '0') + '-' + day.padStart(2, '0');
+  const parsed = new Date(iso + 'T00:00:00Z');
+  return Number.isFinite(parsed.valueOf()) && parsed.toISOString().startsWith(iso) ? iso.slice(0, 7) : '';
+}
+
+function numberMonth(number) {
+  const match = /(20\d{2})(\d{2})(\d{2})\d{4}$/u.exec(number);
+  return match ? dateMonth(match[1], match[2], match[3]) : '';
+}
+
+function readTotals(boxes) {
+  const totals = [];
+  for (const label of boxes.filter(b => totalLabel.test(b.text) && !b.text.includes('(大'))) {
+    const inline = label.text.split(':').at(-1);
+    const amount = cents(inline);
+    if (amount !== null) totals.push(amount);
+    else {
+      const values = boxes.filter(b => b.x > label.x && sameLine(label, b))
+        .map(b => cents(b.text)).filter(value => value !== null);
+      totals.push(...values);
+    }
+  }
+  return totals;
+}
+
+function readNumbers(boxes) {
+  const numbers = [];
+  for (const label of boxes.filter(b => numberLabel.test(b.text))) {
+    const next = boxes.filter(b => b.x > label.x && sameLine(b, label)).sort((a, b) => a.x - b.x)[0];
+    const raw = label.text.split(numberLabel).at(-1) || next?.text || '';
+    // Keep the exact number from the page. Only accept a complete recognized
+    // pattern on scans, never reconstruct a handwritten ID from its filename.
+    if (label.confidence == null) {
+      if (/^[A-Za-z0-9][A-Za-z0-9._/-]{2,63}$/u.test(raw)) numbers.push(raw);
+    } else {
+      for (const value of [raw, ...(label.alternatives || []), ...(next?.alternatives || [])]) {
+        const match = /(?:^|[^A-Z0-9])(ZJMDST\d{2}20\d{10})(?![A-Z0-9])/u.exec(clean(value));
+        if (match && numberMonth(match[1])) numbers.push(match[1]);
+      }
+    }
+  }
+  return numbers;
+}
+
+function readMonths(boxes) {
+  const months = [];
+  for (const label of boxes.filter(b => /签(?:署|订|约)(?:日期|时间)/u.test(b.text))) {
+    const line = [label, ...boxes.filter(b => b.x > label.x && sameLine(b, label)).sort((a, b) => a.x - b.x)];
+    const match = /签(?:署|订|约)(?:日期|时间):?(20\d{2})[年.\/-](\d{1,2})(?:[月.\/-](\d{1,2})?(?!\d)|$)/u
+      .exec(line.map(b => b.text).join(''));
+    if (match) months.push(dateMonth(match[1], match[2], match[3]));
+  }
+  return months.filter(Boolean);
+}
+
+function tableHeader(boxes, quantity) {
+  const nearby = boxes.filter(b => Math.abs(b.y - quantity.y) <= 1.3 * Math.max(quantity.h, b.h));
+  const at = pattern => nearby.find(b => pattern.test(b.text))?.x;
+  const unit = at(/^单?位$/u);
+  const price = at(/单价/u);
+  const amount = at(/总金|^金额/u);
+  const code = at(/^(?:(?:物料|产品).|[编編])[码號号碼]$/u);
+  if (!(unit < quantity.x && quantity.x < amount && code < unit)) return null;
+  return { code, unit, quantity: quantity.x, price, amount };
+}
+
+// Anchor rows on the quantity column. Names, models and notes often wrap
+// onto two or three baselines that must not be counted as separate items.
+function readTable(pages, warnings) {
+  const rows = [];
+  let columns;
+  for (const boxes of pages) {
+    for (const box of boxes) {
+      if (/^[数數]量$/u.test(box.text)) {
+        columns = tableHeader(boxes, box);
+        continue;
+      }
+      if (totalLabel.test(box.text) || /^交货(?:地点|时间)/u.test(box.text)) columns = null;
+      if (!columns || Math.abs(box.x - columns.quantity) > 0.42 * (columns.quantity - columns.unit)) continue;
+      const quantity = decimal(box.text);
+      if (!quantity) continue;
+      const peers = boxes.filter(b => b !== box && sameLine(b, box));
+      const cell = (x, gap = columns.quantity - columns.unit) =>
+        peers.find(b => Math.abs(b.x - x) < 0.46 * gap)?.text || '';
+      const code = cell(columns.code);
+      // In scans a slash in the adjacent SKU cell can be merged into the unit.
+      const unitText = cell(columns.unit) || peers.find(b =>
+        /^\/[\p{Script=Han}]+$/u.test(b.text) && Math.abs(b.x - columns.unit) < 0.03)?.text || '';
+      const unit = unitText === '↑' && box.confidence != null ? '个' : unitText.replace(/^\/(?=.)/u, '');
+      const amountCents = cents(cell(columns.amount, columns.amount - (columns.price ?? columns.quantity)));
+      const price = decimal(cell(columns.price));
+      const mismatch = price && amountCents !== null && rowTotal(quantity, price) !== amountCents;
+      if (mismatch) warnings.push('单价乘数量与行金额不符，请核对明细数量。');
+      rows.push({ code, quantity: mismatch ? '' : quantity, unit, amountCents });
+    }
+  }
+  return rows;
+}
+
+// Scans and searchable PDFs can merge adjacent headers into the same text box.
+function splitHeaders(box) {
+  const text = clean(box.text);
+  const parts = text.split(/(?<=单价)(?=(?:含税运?)?总金)|(?<=单位)(?=数量)/u);
+  if (parts.length !== 2 || !box.w) return [{ ...box, text }];
+  return parts.map((part, i) => ({ ...box, text: part, x: box.x + (i ? 1 : -1) * box.w / 4 }));
+}
+
+export function parseContractPages(pages) {
+  const normalized = pages.map(page => page.flatMap(splitHeaders).sort((a, b) => a.y - b.y));
+  const warnings = [];
+  const boxes = normalized.flat();
+  const isContract = boxes.some(b => /^(?:采购|购销|销售)合同$/u.test(b.text) || numberLabel.test(b.text));
+  const numbers = unique(normalized.flatMap(readNumbers));
+  const number = numbers.length === 1 ? numbers[0] : '';
+  const months = unique(normalized.flatMap(readMonths));
+  const month = months.length > 1 ? '' : months[0] || numberMonth(number);
+  const totals = unique(normalized.flatMap(readTotals));
+  const totalCents = totals.length === 1 ? totals[0] : null;
+  const rows = readTable(normalized, warnings);
+  if (!number) warnings.push('合同编号缺失、手写或存在多个结果，请按原件核对。');
+  if (!month) warnings.push('无法确认合同签署月份。');
+  if (totalCents === null) warnings.push('无法确认唯一的合同合计金额。');
+  if (!rows.length || rows.some(r => !r.unit || !r.quantity || r.amountCents === null)) {
+    warnings.push('合同明细的单位、数量或行金额不完整。');
+  } else if (totalCents !== null && rows.reduce((sum, row) => sum + row.amountCents, 0) !== totalCents) {
+    warnings.push('合同明细与合计金额不一致，请按原件核对。');
+  }
+  return { isContract, number, month, totalCents, rows, warnings: unique(warnings) };
+}
+
+export async function readContract(bytes, filename) {
+  let pages = [];
+  if (/\.pdf$/iu.test(filename) || bytes.subarray(0, 5).toString() === '%PDF-') {
+    pages = await textPages(bytes).catch(() => []);
+    if (pages.length && pages.every(page => page.length > 1)) {
+      const result = parseContractPages(pages);
+      if (result.isContract && !result.warnings.length) return result;
+    }
+  }
+  try {
+    const scanned = await scan(bytes);
+    return parseContractPages(scanned.map((page, i) => {
+      const original = pages[i];
+      if (!original?.length) return page;
+      const text = parseContractPages([original]);
+      const ocr = parseContractPages([page]);
+      return text.warnings.length < ocr.warnings.length || (!ocr.isContract && text.isContract) ? original : page;
+    }));
+  } catch (error) {
+    const result = parseContractPages(pages);
+    result.warnings.unshift(error.message);
+    return result;
+  }
+}

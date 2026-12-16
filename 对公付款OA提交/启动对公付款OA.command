@@ -13,7 +13,7 @@ if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number
   fail '请安装 Node.js 22.13 或更新的 LTS 版本，再双击启动。https://nodejs.org/'
 fi
 if ! cmp -s package-lock.json node_modules/.payment-installed-lock.json ||
-    ! node -e 'require.resolve("playwright"); require.resolve("pdfjs-dist/package.json")' >/dev/null 2>&1; then
+    ! node -e 'for (const name of ["playwright","pdfjs-dist/package.json","fflate","saxes"]) require.resolve(name)' >/dev/null 2>&1; then
   printf '%s\n' '正在安装启动依赖。首次运行需要联网。'
   npm ci --ignore-scripts --no-audit --no-fund || fail '依赖安装失败，请检查网络后重试。'
   cp package-lock.json node_modules/.payment-installed-lock.json || fail '请检查程序文件夹的写入权限。'

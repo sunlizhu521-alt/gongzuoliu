@@ -7,12 +7,15 @@ import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { readInvoice } from './invoice.mjs';
+import { readContract } from './contract-reader.mjs';
+import { lookupBank } from './bank-reader.mjs';
 import { INVOICE_EXTENSION, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
 import { preparePayment } from './payment-oa.mjs';
 
 const configFile = fileURLToPath(new URL('./local/settings.json', import.meta.url));
 const textFields = [
   'payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'apNumber', 'prepayment', 'title',
+  'exchangeRate', 'bankName', 'bankAccount', 'bankCode',
 ];
 const fieldLimits = { notes: 4000, order: 300, apNumber: 300 };
 
@@ -26,7 +29,7 @@ function oaOrigin(input) {
   return '';
 }
 
-function validateFields(form) {
+async function validateFields(form, findBank) {
   const raw = form.get('fields');
   if (typeof raw !== 'string' || raw.length > 12_000) throw new Error('申请信息格式无效。');
   const data = JSON.parse(raw);
@@ -35,11 +38,26 @@ function validateFields(form) {
   if (!oaUrl) throw new Error('请输入公司 OA 地址。');
   const fields = {};
   for (const name of textFields) {
-    const value = data[name] ?? '';
+    const value = data[name] ?? (name === 'exchangeRate' ? '1' : '');
     if (typeof value !== 'string' || value.length > (fieldLimits[name] ?? 200)) throw new Error('申请信息格式或长度有误。');
     fields[name] = value.trim();
   }
   if (!fields.payee) throw new Error('请先核对收款单位。');
+  if (!/^\d{1,12}(?:\.\d{1,12})?$/.test(fields.exchangeRate) || Number(fields.exchangeRate) <= 0) {
+    throw new Error('汇率须为大于零的正数。');
+  }
+  fields.bankAccount = fields.bankAccount.replace(/\s+/gu, '');
+  if (!fields.bankName || !/^\d+$/.test(fields.bankAccount) || /^0+$/.test(fields.bankAccount)) {
+    throw new Error('请核对收款银行名称和完整的收款账号。');
+  }
+  const { options } = await findBank(fields.payee);
+  const matches = options.filter(row => row.bankName === fields.bankName && row.bankAccount === fields.bankAccount);
+  if (data.bankManual === true) {
+    fields.bankCode = matches.length === 1 ? matches[0].bankCode : '';
+  } else if ((options.length > 1 && data.bankChosen !== true) ||
+      matches.filter(row => row.bankCode === fields.bankCode).length !== 1) {
+    throw new Error('维度表中的银行信息已变化，请点击「重新匹配」并核对。');
+  }
   if (fields.date) {
     const parsed = new Date(`${fields.date}T00:00:00Z`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fields.date) || !Number.isFinite(+parsed) || !parsed.toISOString().startsWith(fields.date)) {
@@ -65,12 +83,12 @@ async function readBytes(request, limit) {
   return Buffer.concat(chunks, size);
 }
 
-async function parsePayment(request) {
+async function parsePayment(request, findBank) {
   const contentType = request.headers['content-type'] ?? '';
   if (!contentType.startsWith('multipart/form-data;')) throw new Error('申请资料格式无效。');
   const body = await readBytes(request, MAX_PAYMENT_BYTES);
   const form = await new Response(body, { headers: { 'Content-Type': contentType } }).formData();
-  const input = validateFields(form);
+  const input = await validateFields(form, findBank);
   const invoiceFiles = form.getAll('invoice');
   const attachmentFiles = form.getAll('attachment');
   if (!invoiceFiles.length) throw new Error('请至少选择一份需要扫描的发票。');
@@ -79,6 +97,7 @@ async function parsePayment(request) {
   const digests = new Set();
   const invoiceFingerprints = new Set();
   const invoiceNumbers = new Set();
+  const invoiceDetails = [];
 
   async function load(files, isInvoice) {
     const list = [];
@@ -97,13 +116,12 @@ async function parsePayment(request) {
       digests.add(digest);
       if (isInvoice) {
         invoiceFingerprints.add(digest);
-        if (/\.pdf$/i.test(file.name)) {
-          const invoice = await readInvoice(buffer).catch(() => null);
-          if (invoice?.number) {
-            if (invoiceNumbers.has(invoice.number)) throw new Error('选择的文件中有重复发票号码。');
-            invoiceNumbers.add(invoice.number);
-            invoiceFingerprints.add(`invoice:${invoice.number}`);
-          }
+        const invoice = /\.pdf$/i.test(file.name) ? await readInvoice(buffer).catch(() => null) : null;
+        invoiceDetails.push(invoice);
+        if (invoice?.number) {
+          if (invoiceNumbers.has(invoice.number)) throw new Error('选择的文件中有重复发票号码。');
+          invoiceNumbers.add(invoice.number);
+          invoiceFingerprints.add('invoice:' + invoice.number);
         }
       }
       list.push({ name: file.name, mimeType: file.type || 'application/octet-stream', buffer });
@@ -113,7 +131,7 @@ async function parsePayment(request) {
   const invoices = await load(invoiceFiles, true);
   const attachments = await load(attachmentFiles, false);
   // The original invoice is retained with supporting files as well as scanned into the invoice table.
-  return { ...input, invoices, attachments: [...attachments, ...invoices], invoiceFingerprints };
+  return { ...input, invoices, invoiceDetails, attachments: [...attachments, ...invoices], invoiceFingerprints };
 }
 
 function send(response, code, value) {
@@ -123,6 +141,7 @@ function send(response, code, value) {
 
 export async function startPaymentServer({
   getContext, settingsPath = configFile, prepare = preparePayment,
+  findBank = lookupBank, parseContract = readContract,
 } = {}) {
   const filenames = new Map([
     ['/', ['payment.html', 'text/html']],
@@ -158,18 +177,30 @@ export async function startPaymentServer({
       const bytes = await readBytes(request, MAX_INVOICE_BYTES);
       return send(response, 200, await readInvoice(bytes));
     }
+    if (request.method === 'POST' && request.url === '/api/bank') {
+      const payee = (await readBytes(request, 1024)).toString('utf8').trim();
+      if (!payee || payee.length > 200) throw new Error('请核对收款单位全称。');
+      return send(response, 200, await findBank(payee));
+    }
+    if (request.method === 'POST' && request.url === '/api/contract') {
+      const name = decodeURIComponent(request.headers['x-file-name'] ?? '');
+      if (!/^[^/\\\u0000-\u001f]+\.(?:pdf|jpe?g|png)$/i.test(name)) throw new Error('请选择 PDF、JPG 或 PNG 合同。');
+      const bytes = await readBytes(request, MAX_PAYMENT_BYTES);
+      if (!bytes.length) throw new Error('空合同文件。');
+      return send(response, 200, await parseContract(bytes, name));
+    }
     if (request.method !== 'POST' || request.url !== '/api/prepare') return send(response, 404, { error: '操作不存在。' });
     if (!getContext) return send(response, 409, { error: '本窗口用于预览，请双击启动程序后打开 OA。' });
     if (accepting || status.state === 'running') return send(response, 409, { error: '正在处理上一单。' });
     accepting = true;
     try {
-      const { invoiceFingerprints, ...input } = await parsePayment(request);
+      const { invoiceFingerprints, ...input } = await parsePayment(request, findBank);
       if ([...invoiceFingerprints].some(key => attempted.has(key))) {
         return send(response, 409, { error: '本次启动已处理过其中的发票，请到 OA 核对票夹和付款单。' });
       }
       status = { state: 'running', message: '正在打开 OA。若出现登录页，请在 OA 登录。', oaUrl: input.oaUrl };
       await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
-        writeFile(settingsPath, JSON.stringify({ oaUrl: input.oaUrl }), { mode: 0o600 })).catch(() => {});
+        writeFile(settingsPath, JSON.stringify({ ...settings, oaUrl: input.oaUrl }), { mode: 0o600 })).catch(() => {});
       void (async () => {
         let filesMayHaveBeenSent = false;
         const markAttempt = () => {

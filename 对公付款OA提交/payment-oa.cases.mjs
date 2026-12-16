@@ -30,18 +30,93 @@ const lookup = (id, title, options, previous = '') => `
     </section>
   </div>`;
 
-const scanner = `<!doctype html><meta charset="utf-8">
-  <button id="entry">发票录入</button>
-  <div id="import" hidden><input type="file" multiple><button id="start">开始识别</button></div>
-  <script>
-    window.scans = [];
-    document.querySelector('#entry').onclick = () => { document.querySelector('#import').hidden = false; };
-    document.querySelector('#start').onclick = () => {
-      window.scans.push([...document.querySelector('input').files].map(file => file.name));
-    };
-  </script>`;
+const invoiceDetails = [
+  { number: '11111111111111111111', grossCents: 14250 },
+  { number: '22222222222222222222', grossCents: 47500 },
+];
+const unrelated = { number: '33333333333333333333', grossCents: 14250 };
 
-function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '' } = {}) {
+function scanner({ resultText = '识别完成，成功2张，失败0张', imported = invoiceDetails,
+  tickets = [unrelated, invoiceDetails[1], invoiceDetails[0]], preselected = '', filterOnly = false, masked = false } = {}) {
+  const table = (list, picker) => `
+    <table><thead><tr><th>选择</th><th>发票号码</th><th>发票金额</th></tr></thead>
+      <tbody>${list.map(({ number, grossCents }) => `<tr>
+        <td>${picker ? `<input type="checkbox" ${number === preselected ? 'checked' : ''}>` : ''}</td>
+        <td>${number}</td><td>￥${(grossCents / 100).toFixed(2)}</td>
+      </tr>`).join('')}</tbody>
+    </table>`;
+  return `<!doctype html><meta charset="utf-8">
+    <button id="entry">发票录入</button>
+    <div id="import" hidden><input type="file" multiple><button id="start">开始识别</button></div>
+    <div id="result" role="dialog" hidden>${resultText}${table(imported, false)}<button>确定</button></div>
+    <div id="list" hidden>
+      <input type="text" placeholder="请输入搜索内容">
+      ${table(tickets, true)}
+      <div id="selected"></div><div id="total"></div>
+      <button id="cancel">取消</button><button id="confirm">确定</button>
+    </div>
+    <section role="dialog" hidden id="detail"><div>发票详情</div><span></span><button>关闭</button></section>
+    <script>
+      window.scans = [];
+      window.steps = [];
+      const result = document.querySelector('#result');
+      const list = document.querySelector('#list');
+      const entry = document.querySelector('#import');
+      document.querySelector('#entry').onclick = () => { entry.hidden = false; };
+      document.querySelector('#start').onclick = () => {
+        window.scans.push([...document.querySelector('input').files].map(file => file.name));
+        setTimeout(() => { entry.hidden = true; result.hidden = false; }, 100);
+      };
+      const rows = [...list.querySelectorAll('tbody tr')];
+      const identities = new Map(rows.map(tr => [tr, tr.cells[1].textContent]));
+      if (${masked}) rows.forEach((tr, i) => {
+        const cell = tr.cells[1];
+        tr.dataset.rowKey = 'ticket-' + i;
+        cell.textContent = '1234******';
+        if (i === 1) {
+          cell.onmouseenter = () => { cell.title = identities.get(tr); };
+          cell.onmouseleave = () => { cell.title = ''; };
+        } else {
+          const detail = document.querySelector('#detail');
+          cell.innerHTML = '<button type="button">查看详情</button>';
+          cell.firstChild.onclick = () => {
+            detail.hidden = false;
+            detail.querySelector('span').textContent = '发票号码 ' + identities.get(tr);
+            detail.querySelector('button').onclick = () => {
+              detail.hidden = true;
+              tr.parentNode.append(tr);
+            };
+          };
+        }
+      });
+      const checked = () => rows.filter(row => row.querySelector('input').checked);
+      function recount() {
+        const selected = checked();
+        document.querySelector('#selected').textContent = '已选' + selected.length + '条';
+        document.querySelector('#total').textContent = '总金额:' +
+          selected.reduce((total, tr) => total + Number(tr.cells[2].textContent.slice(1)), 0).toFixed(2);
+      }
+      const search = list.querySelector('[type=text]');
+      function filter() {
+        rows.forEach(row => { row.hidden = !identities.get(row).includes(search.value); });
+      }
+      search.onkeydown = event => { if (event.key === 'Enter') filter(); };
+      result.querySelector('button').onclick = () => {
+        window.steps.push('recognition');
+        result.hidden = true;
+        list.hidden = false;
+        if (${filterOnly}) rows.slice(1).forEach(row => { row.hidden = true; });
+        recount();
+      };
+      list.onchange = recount;
+      document.querySelector('#confirm').onclick = () => {
+        window.steps.push('picker');
+        window.parent.postMessage(checked().map(tr => [identities.get(tr), tr.cells[2].textContent.slice(1)]), '${new URL(oaUrl).origin}');
+      };
+    </script>`;
+}
+
+function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], priorAccount = '', priorRate = '', incorrectDetail = false } = {}) {
   return `<!doctype html><meta charset="utf-8"><title>创建 - ${title}</title>
     <button type="button" role="tab">流程图</button><button type="button" role="tab" id="form">流程表单</button>
     <div class="wf-req-form-content" style="display:none">
@@ -49,7 +124,18 @@ function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment
       <input id="requestname" value="${title}-示例申请人">
       <input id="field6722" value="原有订单">
       <input id="field6735"><input id="field6744"><textarea id="field6747"></textarea>
-      <input id="field6739" value="${paid}">
+      <input id="field6739" value="${paid}"><input id="field6738" value="${priorRate}">
+      <input id="field6746" value="${priorAccount}">
+      <div data-fieldmark="field10971"></div>
+      <div data-fieldmark="field10980">
+        <span class="ant-select-selection__choice__content"></span><button class="lookup-open">浏览</button>
+        <section role="dialog" aria-label="示例－收款银行名称" hidden>
+          <input type="text" id="search"><button class="query">查询</button>
+          <table hidden><tbody>${bankOptions.map(([name, code]) =>
+            `<tr><td class="wea-url">${name}</td><td>${code}</td></tr>`).join('')}</tbody></table>
+          <button type="button" class="cancel">取消</button>
+        </section>
+      </div>
       ${picker('field8323', '货品采购付款', type)}${picker('field6741', '是')}
       ${lookup('field6720', '公司', companyOptions)}${lookup('field6736', '币种', ['人民币'], currency)}${picker('field6734', '否', prepayment)}
       <div data-fieldmark="field6733">
@@ -87,6 +173,20 @@ function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment
           dialog.hidden = true;
         };
       }
+      document.querySelector('.query').onclick = () => {
+        if (document.querySelector('#search').value === '示例银行支行') document.querySelector('[role=dialog] table').hidden = false;
+      };
+      window.onmessage = event => {
+        if (event.origin !== '${new URL(trustedScanner).origin}') return;
+        document.querySelector('#myIframe').hidden = true;
+        event.data.forEach(([number, amount], i) => {
+          const row = document.createElement('div');
+          row.innerHTML = '<div data-fieldmark="field10270_' + i + '"><span class="ant-select-selection__choice__content">' + number +
+            '</span><input type="hidden" value="internal-id"></div><div data-fieldmark="field10109_' + i +
+            '"><input type="hidden" value="' + (${incorrectDetail} ? '9.50' : amount) + '"></div>';
+          document.body.append(row);
+        });
+      };
       const calendar = document.querySelector('.ant-calendar');
       document.querySelector('.picker-icon').onclick = () => { calendar.hidden = false; };
       calendar.querySelector('.ant-calendar-next-month-btn').onclick = () => { calendar.querySelector('td').title = '2026-12-6'; };
@@ -132,7 +232,7 @@ async function scenario(t, opts = {}) {
   await context.route('**/*', route => {
     const path = new URL(route.request().url()).pathname;
     const catalog = `<!doctype html><meta charset="utf-8"><a title="${title}" target="_blank" href="${opts.requestUrl ?? requestUrl}">${title}</a>`;
-    const body = path.endsWith('static/index.html') ? catalog : path === '/corpInvoice/' ? scanner : request(opts);
+    const body = path.endsWith('static/index.html') ? catalog : path === '/corpInvoice/' ? scanner(opts) : request(opts);
     return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
   });
   return context;
@@ -141,15 +241,16 @@ async function scenario(t, opts = {}) {
 const fields = {
   title: '示例采购付款', payee: '示例公司', order: '示例订单', contractAmount: '100.00',
   notes: '示例付款说明', paymentAmount: '39.00', apNumber: '示例应付单', company: '示例业务公司',
+  bankName: '示例银行支行', bankAccount: '00012345678901234567', bankCode: '012345678901', exchangeRate: '1',
   currency: '人民币', prepayment: '否', date: '2026-12-06',
 };
 
-test('fills verified controls, uploads ordinary attachments, and starts scanning without saving or submitting', async t => {
+test('fills verified controls, uploads ordinary attachments, and verifies only the uploaded invoices without saving or submitting', async t => {
   const context = await scenario(t, { paid: '42.00' });
   const statuses = [];
   const invoices = [file('发票1.pdf'), file('发票2.pdf')];
   const result = await preparePayment(context, {
-    oaUrl, fields, invoices, attachments: [file('合同.pdf'), file('入库单.pdf'), ...invoices],
+    oaUrl, fields, invoices, invoiceDetails, attachments: [file('合同.pdf'), file('入库单.pdf'), ...invoices],
   }, (message, state) => statuses.push({ message, ...state }));
   const form = context.pages().find(page => page.url().includes('static4form/'));
   assert.equal(await form.locator('#requestname').inputValue(), '示例采购付款');
@@ -157,6 +258,14 @@ test('fills verified controls, uploads ordinary attachments, and starts scanning
   assert.equal(await form.locator('#field6735').inputValue(), '100.00');
   assert.equal(await form.locator('#field6744').inputValue(), '示例公司');
   assert.equal(await form.locator('#field6739').inputValue(), '42.00');
+  assert.equal(await form.locator('#field6738').inputValue(), '1');
+  assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
+  assert.equal(await form.locator('[data-fieldmark=field10980] .ant-select-selection__choice__content').textContent(), fields.bankName);
+  const frame = form.frames().find(frame => frame.url() === trustedScanner);
+  assert.deepEqual(await frame.evaluate(() => window.steps), ['recognition', 'picker']);
+  assert.deepEqual(await form.locator('[data-fieldmark^="field10270_"]').allTextContents(), [invoiceDetails[1].number, invoiceDetails[0].number]);
+  assert.equal(result.invoiceCount, 2);
+  assert.equal(result.scanVerified, true);
   assert.equal(await form.locator('[data-fieldmark="field8323"] [role="combobox"]').textContent(), '货品采购付款');
   assert.equal(await form.locator('[data-fieldmark="field6741"] [role="combobox"]').textContent(), '是');
   for (const label of ['业务所属公司', '币种', '是否为预付款', '要求付款日期']) {
@@ -169,7 +278,7 @@ test('fills verified controls, uploads ordinary attachments, and starts scanning
   assert.equal(await form.evaluate(() => window.uploadOverlap || window.scanOpenedDuringUpload), false);
   assert.ok(result.manual.includes('合同/订单号：已有其他内容，原值已保留'));
   assert.ok(statuses.some(({ message }) => message.includes('发票扫描')));
-  assert.deepEqual(statuses.map(({ filesMayHaveBeenSent }) => filesMayHaveBeenSent), [false, false, true, true, true]);
+  assert.deepEqual(statuses.map(({ filesMayHaveBeenSent }) => filesMayHaveBeenSent), [false, false, true, true, true, true, true]);
   assert.deepEqual(result.attachmentNames, ['合同.pdf', '入库单.pdf', '发票1.pdf', '发票2.pdf']);
   assert.equal(result.scanStarted, true);
 });
@@ -221,6 +330,67 @@ test('rejects a foreign scanner and leaves invoice files untouched', async t => 
   await form.frameLocator('iframe#myIframe').locator('#entry').waitFor();
   const frame = form.frames().find(frame => frame.url().endsWith('/corpInvoice/'));
   assert.deepEqual(await frame.evaluate(() => window.scans), []);
-  assert.equal(await frame.locator('input').evaluate(input => input.files.length), 0);
+  assert.equal(await frame.locator('input[type=file]').evaluate(input => input.files.length), 0);
   assert.deepEqual(transferFlags, [false, false, false]);
 });
+
+test('searches exact bank names, differentiates bank codes, preserves other rates', async t => {
+  const context = await scenario(t, { priorRate: '7.2560', bankOptions: [
+    [fields.bankName, '999999999999'], [fields.bankName, fields.bankCode],
+  ] });
+  const result = await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [] });
+  const form = context.pages().find(page => page.url().includes('static4form/'));
+  assert.equal(await form.locator('#field6738').inputValue(), '7.2560');
+  assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
+  assert.ok(result.manual.some(s => s.startsWith('汇率')));
+  assert.equal(result.scanVerified, false);
+});
+
+test('stops before upload when bank account conflicts', async t => {
+  const context = await scenario(t, { priorAccount: '00006789' });
+  await assert.rejects(preparePayment(context, {
+    oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
+  }), /收款账号已有其他内容/);
+  const form = context.pages().find(page => page.url().includes('static4form/'));
+  assert.equal(await form.locator('#field6746').inputValue(), '00006789');
+  assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+});
+
+const payment = { oaUrl, fields, invoices: [file('A.pdf'), file('B.pdf')], invoiceDetails, attachments: [] };
+
+test('can use the verified recognition table for image invoices, also across filtered results', async t => {
+  const context = await scenario(t, { filterOnly: true });
+  const result = await preparePayment(context, {
+    ...payment, invoices: [file('A.jpg', 'image/jpeg'), file('B.png', 'image/png')], invoiceDetails: [null, null],
+  });
+  assert.equal(result.scanVerified, true);
+  assert.equal(result.invoiceCount, 2);
+});
+
+test('verifies masked invoice numbers by hover and row details despite reordering and equal amounts', async t => {
+  const context = await scenario(t, { masked: true, imported: [] });
+  const result = await preparePayment(context, payment);
+  assert.equal(result.invoiceCount, 2);
+  assert.equal(result.scanVerified, true);
+  const form = context.pages().find(page => page.url().includes('static4form/'));
+  assert.deepEqual(await form.locator('[data-fieldmark^="field10270_"]').allTextContents(), [invoiceDetails[1].number, invoiceDetails[0].number]);
+});
+
+for (const [name, opts, error, steps] of [
+  ['partially failed recognition', { resultText: '识别完成，成功1张，失败1张' }, /识别失败/, []],
+  ['a different recognized invoice', { imported: [unrelated, invoiceDetails[1]] }, /号码与本次上传不一致/, []],
+  ['a duplicate number in the picker', { tickets: [...invoiceDetails, invoiceDetails[0]] }, /重复票号/, ['recognition']],
+  ['an unrelated preselected ticket', { preselected: unrelated.number }, /其他发票被选中/, ['recognition']],
+  ['a different picker amount', { tickets: [invoiceDetails[0], { ...invoiceDetails[1], grossCents: 0 }] },
+    /发票金额不符/, ['recognition']],
+  ['mismatched OA details after confirmation', { incorrectDetail: true }, /明细的发票号码或金额未通过/, ['recognition', 'picker']],
+]) {
+  test('stops on ' + name, async t => {
+    const context = await scenario(t, opts);
+    await assert.rejects(preparePayment(context, payment), error);
+    const form = context.pages().find(page => page.url().includes('static4form/'));
+    const frame = form.frames().find(frame => frame.url() === trustedScanner);
+    assert.deepEqual(await frame.evaluate(() => window.steps), steps);
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}

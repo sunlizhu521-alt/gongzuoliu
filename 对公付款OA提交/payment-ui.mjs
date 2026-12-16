@@ -17,7 +17,14 @@ const fileRows = $('file-rows');
 const oaUrl = $('oaUrl');
 const gross = $('gross');
 const token = location.hash.slice(1);
-const fields = ['payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'apNumber', 'prepayment', 'title'];
+const fields = ['payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'apNumber', 'prepayment', 'title', 'exchangeRate', 'bankName', 'bankAccount'];
+const bankChoice = $('bank-choice');
+const bankHint = $('bank-hint');
+const bankChecked = $('bank-checked');
+let lookupVersion = 0;
+let lookupTimer;
+let lookingUp = false;
+let bankOptions = [];
 const kinds = { invoice: '发票', contract: '合同', receipt: '入库单', statement: '对账单', other: '其他资料' };
 const states = {
   idle: '选择资料并核对后运行。',
@@ -26,6 +33,7 @@ const states = {
   error: '处理未完成，请查看 OA 窗口。',
 };
 const invoiceReads = new WeakMap();
+const contractReads = new WeakMap();
 let connected = false;
 let busy = false;
 let workflowState = 'idle';
@@ -65,6 +73,74 @@ function readInvoice(file) {
   return invoiceReads.get(file);
 }
 
+function readContract(file) {
+  if (!contractReads.has(file)) {
+    setSummary(`正在本机识别 ${file.name}，扫描件可能需要一些时间…`);
+    const job = api('/api/contract', { method: 'POST', body: file, headers: { 'x-file-name': encodeURIComponent(file.name) } })
+      .catch(error => {
+        contractReads.delete(file);
+        throw error;
+      });
+    contractReads.set(file, job);
+  }
+  return contractReads.get(file);
+}
+
+function setBank(option) {
+  $('bankName').value = option?.bankName ?? '';
+  $('bankAccount').value = option?.bankAccount ?? '';
+  confirmed.checked = bankChecked.checked = false;
+}
+
+function selectedBank() {
+  const bank = bankChoice.value === '' ? null : bankOptions[Number(bankChoice.value)];
+  return bank && bank.bankName && bank.bankAccount && bank.bankName === $('bankName').value.trim()
+    && bank.bankAccount === $('bankAccount').value.replace(/\s+/gu, '') ? bank : null;
+}
+
+function matchBank({ preserve = false, debounce = false } = {}) {
+  clearTimeout(lookupTimer);
+  const version = ++lookupVersion;
+  const payee = $('payee').value.trim();
+  const previous = preserve && active.bankPayee === payee && $('bankName').value + $('bankAccount').value;
+  if (!previous) active.chosenBank = null;
+  active.bankPayee = payee;
+  bankOptions = [];
+  bankChoice.replaceChildren(new Option('请选择收款银行和账号', ''));
+  $('bank-choices').hidden = true;
+  if (!previous) setBank(null);
+  confirmed.checked = bankChecked.checked = false;
+  lookingUp = Boolean(payee);
+  bankHint.classList.remove('issue');
+  bankHint.textContent = payee ? '正在读取本机银行维度表…' : '填写收款单位后自动匹配银行维度表。';
+  syncControls();
+  if (!payee) return;
+  lookupTimer = setTimeout(async () => {
+    const data = await api('/api/bank', { method: 'POST', body: payee })
+      .catch(() => ({ options: [], warnings: ['无法读取银行维度表，请重新匹配或手工核对。'] }));
+    if (version !== lookupVersion) return;
+    lookingUp = false;
+    bankOptions = data.options;
+    for (const [index, row] of bankOptions.entries()) {
+      bankChoice.add(new Option(`${row.bankName || '待补银行'}　${row.bankAccount || '待补账号'}${row.bankCode ? '　行号 ' + row.bankCode : ''}`, String(index)));
+    }
+    $('bank-choices').hidden = bankOptions.length < 2;
+    if (bankOptions.length === 1) {
+      bankChoice.value = '0';
+      if (!previous) setBank(bankOptions[0]);
+    } else if (previous && active.chosenBank) {
+      const selected = bankOptions.findIndex(row => row.bankName === active.chosenBank.bankName
+        && row.bankAccount === active.chosenBank.bankAccount && row.bankCode === active.chosenBank.bankCode);
+      if (selected >= 0) bankChoice.value = String(selected);
+    }
+    if (previous && !selectedBank()) data.warnings.push('已保留当前填写的信息，请重新核对。');
+    const code = selectedBank()?.bankCode;
+    bankHint.textContent = data.warnings.join(' ') || '已按供应商全称匹配维度表。' + (code ? '银行行号 ' + code : '');
+    bankHint.classList.toggle('issue', data.warnings.length > 0);
+    syncControls();
+  }, debounce ? 320 : 0);
+}
+
 function eligibleEntries() {
   return (active?.report?.files ?? []).filter(item => !item.duplicateOf);
 }
@@ -94,9 +170,18 @@ function syncControls() {
   source.disabled = locked;
   groups.disabled = locked || drafts.length === 0;
   details.disabled = frozen || !active?.report;
-  confirmed.disabled = details.disabled || active.historical || uploadProblems(eligibleEntries()).length > 0;
+  const awaitingChoice = bankOptions.length > 1 && !bankChoice.value;
+  $('bankName').disabled = $('bankAccount').disabled = lookingUp || awaitingChoice;
+  const manualBank = !lookingUp && !awaitingChoice && $('payee').value.trim() && !selectedBank();
+  $('bank-review').hidden = !manualBank;
+  const account = $('bankAccount').value.replace(/\s+/gu, '');
+  $('bankAccount').setCustomValidity(account && (!/^\d+$/.test(account) || !/[1-9]/.test(account)) ? '请核对账号，填写完整数字。' : '');
+  const bankReady = !lookingUp && !awaitingChoice && $('bankName').value.trim() && /^\d+$/.test(account) && /[1-9]/.test(account)
+    && (!manualBank || bankChecked.checked);
+  confirmed.disabled = details.disabled || active.historical || !bankReady || uploadProblems(eligibleEntries()).length > 0
+    || Boolean(fileRows.querySelector('[data-edited]'));
   run.disabled = confirmed.disabled || !confirmed.checked;
-  for (const control of fileRows.querySelectorAll('input,select')) {
+  for (const control of fileRows.querySelectorAll('input,select,button')) {
     control.disabled = frozen || control.dataset.excluded === 'true';
   }
 }
@@ -107,7 +192,8 @@ function showResult(value) {
     ['OA 待人工核对', value?.manual],
     ['附件', value?.attachmentNames],
   ].filter(([, items]) => Array.isArray(items) && items.length);
-  if (value?.scanStarted) lines.unshift(['发票云', ['已打开扫描录入，请在 OA 核对发票结果']]);
+  if (value?.scanVerified) lines.unshift(['发票云', [`已勾选并核对 ${value.invoiceCount} 张发票，请复核分摊金额和应付单号`]]);
+  else if (value?.scanStarted) lines.unshift(['发票云', ['已打开扫描录入，请在 OA 核对发票结果']]);
   result.replaceChildren(...lines.flatMap(([label, items]) => [element('dt', label), element('dd', items.join('、'))]));
   result.hidden = lines.length === 0;
 }
@@ -155,6 +241,39 @@ function invoiceInfo(item) {
   return info.filter(Boolean).join(' / ');
 }
 
+function contractInfo(draft, { contract: { number, month, totalCents, rows }, file }) {
+  const details = element('details');
+  const amount = Number.isSafeInteger(totalCents) ? formatCents(totalCents) + ' 元' : '金额待核对';
+  details.append(element('summary', [number || '编号待核对', month || '月份待核对', amount].join(' · ')));
+  const code = element('input');
+  code.value = number;
+  code.placeholder = '合同编号';
+  code.setAttribute('aria-label', file.name + ' 合同编号');
+  const signed = element('input');
+  signed.type = 'month';
+  signed.value = month;
+  signed.setAttribute('aria-label', file.name + ' 签署月份');
+  const apply = element('button', '更新编号和月份');
+  apply.type = 'button';
+  details.addEventListener('input', () => {
+    confirmed.checked = false;
+    details.dataset.edited = 'true';
+    syncControls();
+  });
+  apply.addEventListener('click', () => {
+    draft.edits.set(file, { number: code.value.trim(), month: signed.value });
+    void analyse(draft);
+  });
+  details.append(code, signed, apply);
+  const list = element('ul');
+  for (const row of rows) {
+    const value = Number.isSafeInteger(row.amountCents) ? formatCents(row.amountCents) + ' 元' : '金额待核对';
+    list.append(element('li', `${row.code || '无编码'}　${row.quantity ?? '?'}${row.unit || ''}　${value}`));
+  }
+  details.append(list);
+  return details;
+}
+
 function renderFiles(draft) {
   const byPath = new Map((draft.report?.files ?? []).map(item => [item.path, item]));
   const rows = draft.group.files.map(item => {
@@ -178,7 +297,8 @@ function renderFiles(draft) {
       option.value = key;
       category.append(option);
     }
-    category.value = draft.overrides.get(path) || item.kind;
+    const entry = byPath.get(path);
+    category.value = draft.overrides.get(path) || entry?.kind || item.kind;
     category.addEventListener('change', () => {
       draft.overrides.set(path, category.value);
       void analyse(draft);
@@ -189,7 +309,9 @@ function renderFiles(draft) {
     const kind = element('td');
     checkbox.append(included);
     kind.append(category);
-    row.append(checkbox, element('td', path), kind, element('td', checked ? invoiceInfo(byPath.get(path)) : '已排除'));
+    const description = element('td', checked ? invoiceInfo(entry) : '已排除');
+    if (entry?.contract) description.replaceChildren(contractInfo(draft, entry));
+    row.append(checkbox, element('td', path), kind, description);
     return row;
   });
   fileRows.replaceChildren(...rows);
@@ -197,12 +319,14 @@ function renderFiles(draft) {
 }
 
 function fillSuggestions(draft, report) {
-  const suggestions = { payee: report.seller || '', company: report.buyer || '' };
+  const { order, contractAmount, notes } = report.contract;
+  const suggestions = { payee: report.seller || '', company: report.buyer || '', order, contractAmount, notes };
   for (const [name, value] of Object.entries(suggestions)) {
     const input = $(name);
     if (input.value === (draft.suggestions[name] ?? '')) input.value = value;
   }
   draft.suggestions = suggestions;
+  matchBank({ preserve: true });
   gross.value = Number.isSafeInteger(report.grossCents) ? formatCents(report.grossCents) : '';
 }
 
@@ -213,8 +337,15 @@ async function analyse(draft) {
   setSummary('正在读取本组资料…');
   try {
     const files = draft.group.files.filter(item => !draft.excluded.has(item.path))
-      .map(item => ({ ...item, kind: draft.overrides.get(item.path) || item.kind }));
-    const report = await inspectGroup({ ...draft.group, files }, readInvoice);
+      .map(item => ({ ...item, kind: draft.overrides.get(item.path) || item.kind, manualKind: draft.overrides.has(item.path) }));
+    const report = await inspectGroup({ ...draft.group, files }, readInvoice, async file => {
+      const data = await readContract(file);
+      const edits = draft.edits.get(file);
+      if (!edits) return data;
+      const warnings = data.warnings.filter(message => !(edits.number && message.startsWith('合同编号')) &&
+        !(edits.month && message.includes('签署月份')));
+      return { ...data, ...edits, warnings };
+    });
     draft.report = report;
     fillSuggestions(draft, report);
     const eligible = eligibleEntries();
@@ -222,7 +353,7 @@ async function analyse(draft) {
     const notices = [...report.warnings, ...uploadProblems(eligible)];
     if (draft.historical) notices.unshift('所选路径包含「已提交OA」，本组仅可核对。');
     const duplicates = report.files.length - eligible.length;
-    const count = `纳入 ${eligible.length} 件资料，其中 ${invoices.length} 张发票`;
+    const count = `纳入 ${eligible.length} 件资料，其中 ${invoices.length} 张发票、${eligible.filter(item => item.kind === 'contract').length} 份合同`;
     setSummary(duplicates ? `${count}，跳过 ${duplicates} 件重复资料。` : `${count}。`, notices);
   } catch (error) {
     draft.report = null;
@@ -240,6 +371,12 @@ function captureFields() {
 }
 
 function openGroup(index) {
+  ++lookupVersion;
+  clearTimeout(lookupTimer);
+  lookingUp = false;
+  bankOptions = [];
+  $('bank-choices').hidden = true;
+  bankChecked.checked = false;
   if (active) active.values = captureFields();
   active = drafts[index] ?? null;
   for (const name of fields) $(name).value = active?.values[name] ?? '';
@@ -262,7 +399,8 @@ function openGroup(index) {
 folder.addEventListener('change', () => {
   const selected = groupFiles([...folder.files]);
   drafts = selected.map(group => ({
-    group, historical: isHistorical(group), excluded: new Set(), overrides: new Map(), values: { currency: '人民币' }, suggestions: {},
+    group, historical: isHistorical(group), excluded: new Set(), overrides: new Map(), edits: new Map(),
+    values: { currency: '人民币', exchangeRate: '1' }, suggestions: {},
   }));
   active = null;
   groups.replaceChildren(...drafts.map(({ group }, index) => {
@@ -274,6 +412,24 @@ folder.addEventListener('change', () => {
 });
 
 groups.addEventListener('change', () => openGroup(Number(groups.value)));
+$('payee').addEventListener('input', () => matchBank({ debounce: true }));
+$('refresh-bank').addEventListener('click', () => matchBank());
+bankChoice.addEventListener('change', () => {
+  active.chosenBank = bankChoice.value ? bankOptions[Number(bankChoice.value)] : null;
+  setBank(active.chosenBank);
+  const bank = selectedBank();
+  bankHint.classList.toggle('issue', !bank);
+  bankHint.textContent = bank ? '已选定本次收款账号。' + (bank.bankCode ? '银行行号 ' + bank.bankCode : '')
+    : active.chosenBank ? '请按原件补全银行名称和账号。' : '请选择本次收款账号。';
+  syncControls();
+});
+for (const name of ['bankName', 'bankAccount']) $(name).addEventListener('input', () => {
+  bankChecked.checked = false;
+  bankHint.classList.toggle('issue', !selectedBank());
+  bankHint.textContent = selectedBank() ? '已匹配维度表。' : '已手动修改，请核对银行全称和账号。';
+  const account = $('bankAccount').value.replace(/\s+/gu, '');
+  if (account && (!/^\d+$/.test(account) || !/[1-9]/.test(account))) bankHint.textContent = '请核对收款账号，填写完整数字。';
+});
 details.addEventListener('input', () => {
   confirmed.checked = false;
   syncControls();
@@ -285,7 +441,11 @@ form.addEventListener('submit', async event => {
   if (run.disabled || !form.reportValidity()) return;
   const draft = active;
   const data = new FormData();
-  data.append('fields', JSON.stringify({ ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked }));
+  const bank = selectedBank();
+  data.append('fields', JSON.stringify({
+    ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked,
+    bankCode: bank?.bankCode || '', bankManual: !bank && bankChecked.checked, bankChosen: bankOptions.length > 1,
+  }));
   for (const item of eligibleEntries()) {
     data.append(item.kind === 'invoice' ? 'invoice' : 'attachment', item.file, item.file.name);
   }

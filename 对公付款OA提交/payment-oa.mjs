@@ -1,4 +1,5 @@
 import { extname } from 'node:path';
+import { completeInvoiceScan } from './invoice-picker.mjs';
 
 const WORKFLOW = '对公付款申请流程';
 const CATALOG_PATH = '/spa/workflow/static/index.html';
@@ -9,6 +10,7 @@ const SCANNER_ORIGIN = 'https://inc.mypiaojia.com';
 const FIELD_LABELS = {
   title: '请求标题', order: '合同/订单号', contractAmount: '合同金额',
   payee: '收款单位', notes: '付款说明或合同条款',
+  exchangeRate: '汇率',
 };
 const MANUAL_FIELDS = [
   '核对收款银行及账号、应付单、费用分摊和实际付款金额',
@@ -87,9 +89,15 @@ async function defaultTitle(page, current) {
 }
 
 async function fillText(page, selector, value, key) {
-  const equal = key === 'contractAmount'
-    ? (left, right) => centsText(left) === centsText(right)
-    : (left, right) => left === right;
+  function equal(left, right) {
+    if (key === 'contractAmount') return centsText(left) === centsText(right);
+    if (key === 'exchangeRate') {
+      const rate = text => text.replace(/^0+(?=\d)/, '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+      return rate(left) === rate(right);
+    }
+    if (key === 'bankAccount') return left.replace(/\s/g, '') === right;
+    return left === right;
+  }
   const input = await requireOne(visible(page.locator(selector)), '请在 OA 填写');
   const current = (await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim();
   if (equal(current, value)) return;
@@ -116,7 +124,7 @@ async function choose(page, field, value) {
   if (chosen.length !== 1 || chosen[0] !== value) throw new Error('请核对 OA 已选项目');
 }
 
-async function chooseLookup(page, field, dialogName, value) {
+async function chooseLookup(page, field, dialogName, value, bankCode = '') {
   const scope = page.locator(`[data-fieldmark="${field}"]`);
   const selection = () => visible(scope.locator('.ant-select-selection__choice__content'))
     .allTextContents().then(values => values.map(text => text.trim()).filter(Boolean));
@@ -128,8 +136,28 @@ async function chooseLookup(page, field, dialogName, value) {
   await button.click({ timeout: CONTROL_TIMEOUT });
   const dialog = await requireOne(visible(page.getByRole('dialog', { name: dialogName })), '未看到对应查询窗口');
   try {
-    const option = await requireOne(visible(dialog.locator('.wea-url').and(dialog.getByText(value, { exact: true }))),
-      '未找到唯一的同名选项，请在 OA 核对');
+    const exactName = dialog.getByText(value, { exact: true });
+    let options = visible(dialog.locator('.wea-url').and(exactName));
+    if (field === 'field10980') {
+      const search = visible(dialog.locator('input:is([type=search], [type=text], .ant-input)'));
+      if (await search.count() === 1) {
+        await search.fill(value, { timeout: CONTROL_TIMEOUT });
+        const query = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
+        if (await query.count() === 1) await query.click({ timeout: CONTROL_TIMEOUT });
+        else await search.press('Enter', { timeout: CONTROL_TIMEOUT });
+      }
+      const rows = visible(dialog.getByRole('row').filter({ has: page.getByText(value, { exact: true }) }));
+      await requireOne(exactName.filter({ visible: true }).first(), '查不到指定的收款银行名称');
+      if (await rows.count()) {
+        const codes = (await rows.allInnerTexts()).flatMap(row => row.match(/(?<!\d)\d{12}(?!\d)/g) || []);
+        const matching = bankCode && codes.length
+          ? rows.filter({ has: page.getByText(bankCode, { exact: true }) }) : rows;
+        const row = await requireOne(matching, '银行名称或行号无法唯一匹配');
+        options = visible(row.locator('.wea-url'));
+        if (await options.count() > 1) options = options.and(exactName);
+      }
+    }
+    const option = await requireOne(options, '未找到唯一的同名选项，请在 OA 核对');
     await option.click({ timeout: CONTROL_TIMEOUT });
     await dialog.waitFor({ state: 'hidden', timeout: CONTROL_TIMEOUT });
   } finally {
@@ -144,6 +172,30 @@ async function chooseLookup(page, field, dialogName, value) {
   }
   const chosen = await selection();
   if (chosen.length !== 1 || chosen[0] !== value) throw new Error('请核对 OA 已选项目');
+}
+
+async function fillBank(page, origin, { bankName, bankAccount, bankCode, payee }) {
+  const account = 'input#field6746:not([type=hidden])';
+  const input = await requireOne(visible(page.locator(account)), '请在 OA 核对收款账号控件。');
+  const existing = (await input.inputValue({ timeout: CONTROL_TIMEOUT })).replace(/\s/g, '');
+  if (existing && existing !== bankAccount) throw new Error('收款账号已有其他内容，原值已保留。');
+  await chooseLookup(page, 'field10980', /银行|开户行|联行|支行/, bankName, bankCode);
+  const verifyBank = async () => {
+    await assertNewForm(page, origin);
+    const names = await visible(page.locator('[data-fieldmark="field10980"] .ant-select-selection__choice__content')).allTextContents();
+    if (names.length !== 1 || names[0].trim() !== bankName ||
+      (await page.locator('input#field6744').inputValue({ timeout: CONTROL_TIMEOUT })).trim() !== payee) {
+      throw new Error('请核对 OA 收款银行名称和收款单位。');
+    }
+    const line = page.locator('[data-fieldmark="field10971"]');
+    const codes = await line.evaluateAll(cells => cells.flatMap(cell =>
+      [cell.innerText, ...Array.from(cell.querySelectorAll('input:not([type=hidden])'), el => el.value)]
+        .map(value => value.trim()).filter(value => /^\d+$/.test(value))));
+    if (bankCode && codes.some(code => code !== bankCode)) throw new Error('OA 银行行号与维度表不一致。');
+  };
+  await verifyBank();
+  await fillText(page, account, bankAccount, 'bankAccount');
+  await verifyBank();
 }
 
 function canonicalDate(value) {
@@ -227,6 +279,24 @@ async function fillFields(page, origin, fields, hasInvoices) {
     const value = fields[key]?.trim();
     if (value) await tryFill(FIELD_LABELS[key], () => fillText(page, selector, value, key));
   }
+  if (fields.exchangeRate) {
+    if (filled.includes('币种')) {
+      await tryFill('汇率', () => fillText(page, 'input#field6738:not([type=hidden])', fields.exchangeRate, 'exchangeRate'));
+    } else manual.push('汇率：先核对币种再填写');
+  }
+  if (fields.bankName || fields.bankAccount) {
+    if (!filled.includes('收款单位') || !fields.bankName || !fields.bankAccount) {
+      throw new Error('未确认收款单位或银行信息，已暂停上传。请在 OA 核对。');
+    }
+    try {
+      await assertNewForm(page, origin);
+      await fillBank(page, origin, fields);
+      filled.push('收款银行名称', '收款账号');
+    } catch (error) {
+      const reason = error.message.split('\n')[0];
+      throw new Error(`银行信息未核验，已暂停上传。${reason.length < 35 ? reason : '请在 OA 核对收款银行和账号。'}`);
+    }
+  }
   return { filled, manual };
 }
 
@@ -287,7 +357,7 @@ async function uploadAttachments(page, origin, attachments, beforeSend) {
   return names;
 }
 
-async function startInvoiceScan(page, origin, invoices, beforeSend) {
+async function startInvoiceScan(page, origin, invoices, invoiceDetails, beforeSend, progress) {
   await assertNewForm(page, origin);
   const scan = await requireOne(visible(page.locator('#oTable0_locked').getByText('发票扫描', { exact: true })), '没有找到采购明细的「发票扫描」入口。');
   await scan.click({ timeout: CONTROL_TIMEOUT });
@@ -322,14 +392,18 @@ async function startInvoiceScan(page, origin, invoices, beforeSend) {
   await begin.click({ timeout: CONTROL_TIMEOUT }).catch(() => {
     throw new Error('未确认发票是否开始识别，请在当前 OA 窗口检查。');
   });
-  const error = visible(frame.locator('.ant-message-error, .ant-notification-notice-error, [role="alert"]')
-    .filter({ hasText: /失败|错误|异常|不支持/ }));
-  if (await error.first().waitFor({ timeout: 1500 }).then(() => true, () => false)) {
-    throw new Error('发票扫描窗口报告错误，请在当前 OA 窗口检查识别状态。');
-  }
+  await completeInvoiceScan({
+    page, frame, invoices, invoiceDetails, progress,
+    checkForm: () => assertNewForm(page, origin),
+    checkPicker: async () => {
+      await assertNewForm(page, origin);
+      assertScanner();
+      if (frame.isDetached() || !await frameElement.isVisible()) throw new Error('无法确认票夹窗口，请在 OA 核对。');
+    },
+  });
 }
 
-export async function preparePayment(context, { oaUrl, fields, invoices, attachments }, onProgress = () => {}) {
+export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments }, onProgress = () => {}) {
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
   validateFiles(invoices, attachments);
@@ -348,13 +422,15 @@ export async function preparePayment(context, { oaUrl, fields, invoices, attachm
     () => beforeSend('正在上传普通附件。'));
   if (invoices.length) {
     progress('正在打开 OA 发票扫描窗口。');
-    await startInvoiceScan(page, url.origin, invoices, () => beforeSend('正在将发票交给 OA 发票扫描识别。'));
-    manual.push('查看识别结果，选择本单发票，并逐条填写本次分摊金额和应付单单号');
+    await startInvoiceScan(page, url.origin, invoices, invoiceDetails, () => beforeSend('正在将发票交给 OA 发票扫描识别。'), progress);
+    filled.push('发票扫描与勾选');
+    manual.push('逐张核对发票并填写本次分摊金额和应付单单号');
   }
   manual.push(...MANUAL_FIELDS);
   await page.bringToFront();
   return {
     filled, manual, attachmentNames, scanStarted: invoices.length > 0,
-    message: invoices.length ? '已启动 OA 发票识别。请在 OA 核对识别结果和付款表单。' : '已准备 OA 表单。请在 OA 核对付款资料。',
+    scanVerified: invoices.length > 0, invoiceCount: invoices.length,
+    message: invoices.length ? `已核对 OA 明细中的 ${invoices.length} 张发票。请复核分摊金额、应付单及付款表单。` : '已准备 OA 表单。请在 OA 核对付款资料。',
   };
 }

@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { strToU8, zipSync } from 'fflate';
+import { lookupBank } from './bank-reader.mjs';
+
+const headers = ['收款银行', '收款银行名称', '供应商全称', '收款银行行号', '收款账号'];
+const branch = '示例银行一支行';
+const account = '0012345678901234567890';
+const good = ['不可用的别名', branch, '测试(甲)', '001234567890', account];
+
+// Minimal XML fragments for the reader. A second worksheet protects against reading by index.
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'bank-reader-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'fixture.zip');
+  async function set(rows, name = 'Dim-对公付款银行账号') {
+    const xml = rows.map((row, r) => '<row>' + row.map((cell, c) => {
+      if (cell == null) return '';
+      const ref = String.fromCharCode(65 + c) + (r + 1);
+      const body = typeof cell === 'string' ? 't="inlineStr"><is><t>' + cell + '</t></is>' : cell.xml;
+      return '<c r="' + ref + '" ' + body + '</c>';
+    }).join('') + '</row>').join('');
+    await writeFile(path, zipSync({
+      'xl/workbook.xml': strToU8('<workbook><sheet name="旧表" r:id="r1"/><sheet name="' + name + '" r:id="r8"/></workbook>'),
+      'xl/_rels/workbook.xml.rels': strToU8('<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/><Relationship Id="r8" Target="/xl/worksheets/sheet4.xml"/></Relationships>'),
+      'xl/worksheets/sheet1.xml': strToU8('<worksheet/>'),
+      'xl/worksheets/sheet4.xml': strToU8('<worksheet><sheetData>' + xml + '</sheetData></worksheet>'),
+      'xl/sharedStrings.xml': strToU8('<sst><si><r><t>测试</t></r><r><t>（甲）</t></r><rPh><t>注音</t></rPh></si></sst>'),
+    }));
+  }
+  return { path, set, read: (name = '测试(甲)') => lookupBank(name, path) };
+}
+
+test('looks up by normalized full name, keeps account text, deduplicates equivalent rows and reloads changes', async t => {
+  const { read, set } = await fixture(t);
+  await set([headers, [null, branch, { xml: 't="s"><v>0</v>' }, good[3], '００123 45678901234567890'], good]);
+  assert.deepEqual(await read(' 测试（ 甲） '), {
+    options: [{ bankName: branch, bankCode: good[3], bankAccount: account }], warnings: [],
+  });
+  for (const key of ['', '测试', '测试(乙)']) assert.equal((await read(key)).options.length, 0);
+  await set([headers, good, [null, '示例银行二支行', good[2], null, '223456789012']]);
+  const result = await read();
+  assert.deepEqual(result.options.map(option => option.bankAccount), [account, '223456789012']);
+  assert.match(result.warnings.join(''), /多组/);
+});
+
+test('leaves missing fields blank and does not guess malformed or rounded identifiers', async t => {
+  const { read, set } = await fixture(t);
+  await set([headers, [good[0], null, good[2], '123', account]]);
+  assert.deepEqual((await read()).options, [{ bankName: '', bankCode: '', bankAccount: account }]);
+  const bad = [null, '0', '1.23E+18', '123-45', { xml: 't="n"><v>1234567890123450000</v>' },
+    { xml: 't="str"><f>A1</f><v>0012345678</v>' }, { xml: 't="e"><v>#REF!</v>' }];
+  for (const value of bad) {
+    await set([headers, [null, branch, good[2], null, value]]);
+    const result = await read();
+    assert.deepEqual(result.options, [{ bankName: branch, bankCode: '', bankAccount: '' }]);
+    assert.match(result.warnings.join(''), /收款账号/);
+  }
+});
+
+test('handles missing files, broken archives, wrong worksheets and ambiguous columns without leaking data', async t => {
+  const { path, read, set } = await fixture(t);
+  async function check() {
+    const result = await read();
+    assert.deepEqual(result.options, []);
+    assert.ok(result.warnings.length);
+    assert.ok(!JSON.stringify(result).includes(path) && !JSON.stringify(result).includes(account));
+  }
+  await check();
+  await writeFile(path, 'invalid');
+  await check();
+  await set([headers, good], '仅有旧表');
+  await check();
+  for (const rows of [[], [headers], [[...headers, '收款账号'], good], [[headers[0], null, ...headers.slice(2)], good]]) {
+    await set(rows);
+    await check();
+  }
+});

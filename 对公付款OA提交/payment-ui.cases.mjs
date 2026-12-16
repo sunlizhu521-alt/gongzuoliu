@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { chromium } from 'playwright';
+import { startPaymentServer } from './payment-assistant.mjs';
+
+test('folder preview, contract edits, account choices and confirmation stay with the right payee', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'oa-ui-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const primary = { bankName: '样本甲支行', bankAccount: '000012345678901234567', bankCode: '123456789012' };
+  const other = { bankName: '样本乙支行', bankAccount: '000712345678901234567', bankCode: '987654321012' };
+  const calls = [];
+  const server = await startPaymentServer({
+    settingsPath: join(dir, 'settings.json'), getContext: () => ({}),
+    prepare: async (_, input) => {
+      calls.push(input);
+      return { scanVerified: true, invoiceCount: 1, message: '已核对' };
+    },
+    findBank: async payee => ({
+      options: payee === '甲' ? [primary] : payee === '乙' ? [primary, other] : [],
+      warnings: [],
+    }),
+    parseContract: async () => ({
+      isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [],
+      rows: [{ code: '001', unit: '个', quantity: '7', amountCents: 2100 }],
+    }),
+  });
+  t.after(() => server.close());
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(server.url);
+  const at = id => page.locator('#' + id);
+  const wait = (id, value) => page.waitForFunction(([id, expected]) => document.getElementById(id).value === expected, [id, value]);
+  const load = async name => {
+    const folder = join(dir, name);
+    await mkdir(folder);
+    await writeFile(join(folder, '合同.pdf'), 'sample');
+    await writeFile(join(folder, '发票.xml'), 'invoice');
+    await at('folder').setInputFiles(folder);
+    await wait('order', 'SAMPLE20261201');
+  };
+  await load('已提交OA');
+  await at('payee').fill('甲');
+  await wait('bankAccount', primary.bankAccount);
+  assert.ok(await at('confirmed').isDisabled());
+  await load('待处理');
+  assert.equal(await at('exchangeRate').inputValue(), '1');
+  assert.equal(await at('notes').inputValue(), '12月合同，共1个物料编码，总数量7个，总金额21.00元。');
+  await page.locator('details summary').click();
+  await page.getByLabel('合同.pdf 合同编号').fill('SAMPLE-NEW');
+  await page.getByLabel('合同.pdf 签署月份').fill('2026-10');
+  await page.getByRole('button', { name: '更新编号和月份' }).click();
+  await wait('order', 'SAMPLE-NEW');
+  assert.equal(await at('notes').inputValue(), '10月合同，共1个物料编码，总数量7个，总金额21.00元。');
+  await at('notes').fill('人工复核的说明');
+  const include = page.getByRole('checkbox', { name: '纳入 合同.pdf' });
+  await include.uncheck();
+  await wait('contractAmount', '');
+  await include.check();
+  await wait('contractAmount', '21.00');
+  assert.equal(await at('notes').inputValue(), '人工复核的说明');
+  await at('oaUrl').fill('https://oa.example.invalid/');
+  await at('payee').fill('甲');
+  await wait('bankAccount', primary.bankAccount);
+  await at('confirmed').check();
+  await at('payee').fill('不存在');
+  assert.equal(await at('bankAccount').inputValue(), '');
+  assert.equal(await at('confirmed').isChecked(), false);
+  await at('bankName').fill('补填支行');
+  await at('bankAccount').fill('00123456789');
+  assert.ok(await at('confirmed').isDisabled());
+  await at('bank-checked').check();
+  assert.ok(await at('confirmed').isEnabled());
+  await at('payee').fill('乙');
+  await at('bank-choice').waitFor();
+  assert.ok(await at('confirmed').isDisabled());
+  assert.equal(await at('bankName').inputValue(), '');
+  await at('bank-choice').selectOption('1');
+  assert.equal(await at('bankAccount').inputValue(), other.bankAccount);
+  await at('confirmed').check();
+  await at('run').click();
+  await page.getByText(/已勾选并核对 1 张发票/).waitFor();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].fields.bankAccount, other.bankAccount);
+  assert.equal(calls[0].fields.bankCode, other.bankCode);
+  assert.equal(calls[0].fields.payee, '乙');
+  assert.equal(calls[0].fields.notes, '人工复核的说明');
+  assert.equal(calls[0].fields.order, 'SAMPLE-NEW');
+  assert.deepEqual(errors, []);
+});

@@ -37,8 +37,80 @@ function consensus(invoices, field) {
   return values.size === 1 ? values.values().next().value : '';
 }
 
-export async function inspectGroup(group, readInvoice) {
-  const files = group.files.map(({ file, path, kind }) => ({ file, path, kind })).sort((a, b) =>
+// Sum decimal quantities as scaled integers, keeping the precision of each unit.
+function quantities(rows) {
+  const units = new Map();
+  for (const row of rows) {
+    const unit = row.unit?.trim();
+    const quantity = String(row.quantity ?? '').trim();
+    if (!unit || unit === '/' || !/^\d+(?:\.\d+)?$/.test(quantity)) return '';
+    const [whole, decimal = ''] = quantity.split('.');
+    const { value, scale } = units.get(unit) || { value: 0n, scale: 0 };
+    const digits = Math.max(scale, decimal.length);
+    units.set(unit, {
+      value: value * 10n ** BigInt(digits - scale) + BigInt(whole + decimal.padEnd(digits, '0')),
+      scale: digits,
+    });
+  }
+  return [...units].map(([unit, { value, scale }]) => {
+    const digits = String(value).padStart(scale + 1, '0');
+    const number = scale ? (digits.slice(0, -scale) + '.' + digits.slice(-scale)).replace(/\.?0+$/, '') : digits;
+    return number + unit;
+  }).join('、');
+}
+
+export function summarizeContracts(contracts) {
+  const warnings = [];
+  const unique = new Map();
+  const result = { order: '', contractAmount: '', notes: '', warnings };
+  if (!contracts.length) return result;
+  let conflict = false;
+  for (const [index, contract] of contracts.entries()) {
+    const number = contract.number?.normalize('NFKC').replace(/\s+/gu, '');
+    const key = number || index;
+    if (!unique.has(key)) {
+      unique.set(key, contract);
+      continue;
+    }
+    const original = unique.get(key);
+    if (original.totalCents !== contract.totalCents || original.month !== contract.month ||
+        JSON.stringify(original.rows) !== JSON.stringify(contract.rows)) {
+      warnings.push(`合同号 ${number} 对应的资料有差异，请核对并排除错误版本。`);
+      conflict = true;
+    } else {
+      warnings.push(`合同号 ${number} 重复，金额和数量只统计一次。`);
+    }
+  }
+  const items = [...unique.values()];
+  const numbered = [...unique.keys()].every(key => typeof key === 'string');
+  if (numbered) result.order = [...unique.keys()].join('/');
+  else warnings.push('合同编号不完整，请根据附件核对并补全合同/订单号。');
+  if (conflict) return result;
+  const total = items.reduce((sum, item) => sum + item.totalCents, 0);
+  if (items.some(item => !Number.isSafeInteger(item.totalCents) || item.totalCents < 0) || !Number.isSafeInteger(total)) {
+    warnings.push('部分合同总金额无法确认，请核对全部合同后填写。');
+    return result;
+  }
+  result.contractAmount = formatCents(total);
+  if (items.length > 1 && !numbered) warnings.push('合计包含缺少编号的合同，请核对是否重复。');
+  const months = [...new Set(items.map(item => item.month))].sort();
+  const rows = items.flatMap(item => item.rows ?? []);
+  const quantity = quantities(rows);
+  const validRows = items.every(item => item.rows?.length && item.rows.every(row => Number.isSafeInteger(row.amountCents))
+    && item.rows.reduce((sum, row) => sum + row.amountCents, 0) === item.totalCents);
+  if (!validRows || !quantity || !months.every(month => /^\d{4}-(0[1-9]|1[012])$/.test(month))) {
+    warnings.push('请展开合同核对签署月份和明细，补录月份后会重新汇总。明细仍不完整时请手工填写说明。');
+    return result;
+  }
+  const codes = new Set(rows.map(row => String(row.code ?? '').normalize('NFKC').trim()).filter(code => code && code !== '/'));
+  const crossYear = months[0].slice(0, 4) !== months.at(-1).slice(0, 4);
+  const period = months.map(month => (crossYear ? month.slice(0, 4) + '年' : '') + Number(month.slice(5)) + '月').join('、');
+  result.notes = `${period}合同，共${codes.size}个物料编码，总数量${quantity}，总金额${result.contractAmount}元。`;
+  return result;
+}
+
+export async function inspectGroup(group, readInvoice, readContract) {
+  const files = group.files.map(({ file, path, kind, manualKind }) => ({ file, path, kind, manualKind })).sort((a, b) =>
     Number(b.kind === 'invoice') - Number(a.kind === 'invoice')
     || Number(copySuffix.test(a.path)) - Number(copySuffix.test(b.path))
     || a.path.localeCompare(b.path, 'zh-CN', { numeric: true }));
@@ -62,7 +134,22 @@ export async function inspectGroup(group, readInvoice) {
         entry.issue = '文件无法读取';
       }
     }
-    if (kind !== 'invoice' || entry.duplicateOf) continue;
+    if (entry.duplicateOf) continue;
+    if (readContract && !entry.issue && (kind === 'contract' || (kind === 'other' && !entry.manualKind))
+        && /\.(?:pdf|png|jpe?g)$/iu.test(file.name)) {
+      try {
+        const contract = await readContract(file);
+        if (contract.isContract || kind === 'contract') {
+          entry.kind = 'contract';
+          entry.contract = contract;
+          warnings.push(...contract.warnings.map(warning => `${file.name}　${warning}`));
+        }
+      } catch {
+        entry.issue = '本地无法读取，请核对合同和文件类型';
+        warnings.push(`${file.name}　${entry.issue}`);
+      }
+    }
+    if (kind !== 'invoice') continue;
     if (!INVOICE_EXTENSION.test(file.name)) entry.issue = '此格式无法在票夹识别';
     if (file.size > MAX_INVOICE_BYTES) entry.issue = '发票超过 20 MiB';
     if (!entry.issue && /\.pdf$/i.test(file.name)) {
@@ -89,7 +176,13 @@ export async function inspectGroup(group, readInvoice) {
   const buyer = consensus(invoices, 'buyer');
   if (invoices.some(invoice => invoice?.seller) && !seller) warnings.push('发票销方不一致，请按收款单位分别准备。');
   if (invoices.some(invoice => invoice?.buyer) && !buyer) warnings.push('发票购方不一致，请核对业务所属公司。');
+  const contracts = files.filter(entry => entry.kind === 'contract' && !entry.duplicateOf);
+  const contract = summarizeContracts(contracts.map(entry => entry.contract || { rows: [] }));
+  warnings.push(...contract.warnings);
+  if (contract.contractAmount && Number.isSafeInteger(total) && contract.contractAmount !== formatCents(total)) {
+    warnings.push(`合同金额 ${contract.contractAmount} 元与发票价税合计 ${formatCents(total)} 元不一致，请核对附件和本次付款金额。`);
+  }
   return {
-    ...group, files, grossCents: Number.isSafeInteger(total) ? total : null, seller, buyer, warnings,
+    ...group, files, grossCents: Number.isSafeInteger(total) ? total : null, seller, buyer, warnings, contract,
   };
 }

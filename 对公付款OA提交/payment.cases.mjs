@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseInvoiceRows } from './invoice.mjs';
 import { startPaymentServer } from './payment-assistant.mjs';
-import { formatCents, groupFiles, inspectGroup } from './payment-data.mjs';
+import { formatCents, groupFiles, inspectGroup, summarizeContracts } from './payment-data.mjs';
 
 function localFile(path, content = path) {
   const file = new File([content], path.split('/').at(-1));
@@ -57,14 +57,75 @@ test('extracts exact signed cents and validates dates without guessing ambiguous
   assert.equal(parseInvoiceRows([...lines, '发票号码：12345678901234567891']).number, '');
 });
 
+const sample = {
+  isContract: true, number: 'SAMPLE01', month: '2026-11', totalCents: 180000, warnings: [],
+  rows: [
+    { code: '010', quantity: '500', unit: '根', amountCents: 100000 },
+    { code: '020', quantity: '400', unit: '根', amountCents: 80000 },
+  ],
+};
+
+test('contract notes use unique codes, all line quantities, precise units and signed months', () => {
+  const one = summarizeContracts([sample]);
+  assert.equal(one.notes, '11月合同，共2个物料编码，总数量900根，总金额1800.00元。');
+  const second = { ...sample, number: 'SAMPLE02', month: '2026-08', totalCents: 101, rows: [
+    { code: '010', quantity: '1.10', unit: '根', amountCents: 30 },
+    { code: '/', quantity: '2', unit: '套', amountCents: 41 },
+    { code: '', quantity: '0.2', unit: '根', amountCents: 30 },
+  ] };
+  const result = summarizeContracts([sample, second, sample]);
+  assert.equal(result.order, 'SAMPLE01/SAMPLE02');
+  assert.equal(result.contractAmount, '1801.01');
+  assert.equal(result.notes, '8月、11月合同，共2个物料编码，总数量901.3根、2套，总金额1801.01元。');
+  assert.match(result.warnings.join(''), /重复/);
+  const equalAmount = summarizeContracts([sample, { ...sample, number: 'SAMPLE03', month: '2025-11' }]);
+  assert.equal(equalAmount.notes, '2025年11月、2026年11月合同，共2个物料编码，总数量1800根，总金额3600.00元。');
+});
+
+test('missing or conflicting data never silently produces a partial contract summary', () => {
+  assert.equal(summarizeContracts([sample, { ...sample, totalCents: 9 }]).contractAmount, '');
+  assert.equal(summarizeContracts([sample, { ...sample, number: '', totalCents: null }]).contractAmount, '');
+  assert.equal(summarizeContracts([sample, { ...sample, number: '' }]).order, '');
+  for (const contract of [
+    { ...sample, rows: [] }, { ...sample, totalCents: 101 }, { ...sample, month: '' },
+    { ...sample, rows: [{ unit: '套', quantity: '', amountCents: 180000 }] },
+  ]) assert.equal(summarizeContracts([contract]).notes, '');
+  const zero = summarizeContracts([{ ...sample, totalCents: 0, rows: [{ code: '/', unit: '件', quantity: '0.00', amountCents: 0 }] }]);
+  assert.equal(zero.contractAmount, '0.00');
+  assert.match(zero.notes, /总数量0件/);
+});
+
+test('unlabelled contracts are identified by content, explicit choices and duplicate bytes respected', async () => {
+  const [group] = groupFiles([localFile('甲/供货.PDF', 'contract'), localFile('甲/供货 (1).PDF', 'contract'),
+    localFile('甲/发票.pdf'), localFile('甲/其他.pdf')]);
+  group.files.at(-1).manualKind = true;
+  let count = 0;
+  const report = await inspectGroup(group, async () => ({ number: '1', grossCents: 199999 }), async () => {
+    count++;
+    return sample;
+  });
+  assert.equal(count, 1);
+  assert.equal(report.contract.contractAmount, '1800.00');
+  assert.match(report.warnings.join(''), /不一致/);
+  assert.equal(report.files.find(entry => entry.file.name === '供货.PDF').kind, 'contract');
+});
+
 test('local server requires confirmation, prepares both invoice destinations and blocks repeated runs', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'payment-assistant-test-'));
   const settingsPath = join(directory, 'settings.json');
   const calls = [];
   let finish;
   const processing = new Promise(resolve => { finish = resolve; });
+  const bank = { bankName: '示例银行甲支行', bankAccount: '00012345678901234567', bankCode: '000000000001' };
+  let options = [bank];
   const server = await startPaymentServer({
     getContext: () => ({}), settingsPath,
+    findBank: async payee => ({ options: payee === '示例供方' ? options : [], warnings: [] }),
+    parseContract: async (bytes, name) => {
+      assert.equal(bytes.toString(), 'data');
+      assert.equal(name, '样本.pdf');
+      return sample;
+    },
     async prepare(_context, input, progress) {
       calls.push(input);
       progress('模拟扫描');
@@ -77,12 +138,17 @@ test('local server requires confirmation, prepares both invoice destinations and
   const headers = { 'x-payment-token': url.hash.slice(1) };
   assert.equal((await fetch(`${url.origin}/api/status`)).status, 403);
   assert.equal((await fetch(url.origin)).status, 200);
+  const post = (path, body, extra = {}) => fetch(url.origin + '/api/' + path, { method: 'POST', headers: { ...headers, ...extra }, body });
+  assert.equal((await fetch(url.origin + '/api/bank', { method: 'POST', body: '示例供方' })).status, 403);
+  assert.deepEqual((await (await post('bank', '示例供方')).json()).options, [bank]);
+  assert.equal((await post('contract', 'data', { 'x-file-name': 'test.txt' })).status, 400);
+  assert.deepEqual(await (await post('contract', 'data', { 'x-file-name': encodeURIComponent('样本.pdf') })).json(), sample);
 
   function send(overrides = {}) {
     const body = new FormData();
     body.append('fields', JSON.stringify({
       oaUrl: 'https://oa.example.invalid/path', payee: '示例供方', date: '2026-12-15', currency: '人民币',
-      contractAmount: '0', paymentAmount: '', confirmed: true, ...overrides,
+      contractAmount: '0', paymentAmount: '', confirmed: true, ...bank, ...overrides,
     }));
     body.append('invoice', localFile('发票.xml'));
     body.append('attachment', localFile('合同.pdf'));
@@ -92,11 +158,23 @@ test('local server requires confirmation, prepares both invoice destinations and
   assert.equal((await send({ oaUrl: 'https://user:password@oa.example.invalid/' })).status, 400);
   assert.equal((await send({ paymentAmount: '0.00' })).status, 400);
   assert.equal((await send({ date: '2026-02-30' })).status, 400);
+  for (const exchangeRate of ['0', '', '0.0', '-1', '1e6', '1.2.3']) assert.equal((await send({ exchangeRate })).status, 400);
+  for (const bankAccount of ['0', '', '0.123', '1e19', 42]) assert.equal((await send({ bankManual: true, bankAccount })).status, 400);
+  assert.equal((await send({ bankName: '' })).status, 400);
+  assert.equal((await send({ bankCode: '123' })).status, 400);
+  options = [];
+  assert.equal((await send()).status, 400);
+  options = [bank, { ...bank, bankAccount: '123456789' }];
+  assert.equal((await send()).status, 400);
+  options = [bank];
   assert.equal((await send()).status, 202);
   assert.equal((await send()).status, 409);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].fields.currency, '人民币');
   assert.equal(calls[0].fields.paymentAmount, '');
+  assert.equal(calls[0].fields.exchangeRate, '1');
+  assert.equal(calls[0].fields.bankAccount, bank.bankAccount);
+  assert.deepEqual(calls[0].invoiceDetails, [null]);
   assert.deepEqual(calls[0].invoices.map(file => file.name), ['发票.xml']);
   assert.deepEqual(calls[0].attachments.map(file => file.name), ['合同.pdf', '发票.xml']);
   assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), { oaUrl: 'https://oa.example.invalid' });

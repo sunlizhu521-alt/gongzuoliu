@@ -24,6 +24,17 @@
     h2 { margin: 0 0 15px; font-size: 1.08rem; }
     p { margin: 0; line-height: 1.5; }
     .hint { color: var(--secondary); font-size: .87rem; }
+    .hint.issue { color: var(--warning); }
+    .bank { border-block: 1px solid var(--border); padding-block: 14px; }
+    .bank-header { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+    .bank-header button { min-height: 32px; padding: 5px 12px; color: var(--accent); background: #eaf0fc; font-size: .85rem; }
+    .bank-header button:hover:enabled { background: #dce8ff; }
+    .bank-header h2 { margin: 0; }
+    #bankAccount { font-variant-numeric: tabular-nums; letter-spacing: .035em; }
+    details summary { color: var(--accent); cursor: pointer; }
+    details ul { padding-left: 18px; margin: 6px 0 0; }
+    details :is(input, button) { margin-top: 6px; }
+    details button { min-height: 34px; font-size: .83rem; }
     form { display: grid; gap: 14px; }
     .panel { padding: 20px; border: 1px solid var(--border); border-radius: 10px; background: white; }
     fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
@@ -87,7 +98,7 @@
   <main>
     <header>
       <h1>对公付款OA提交</h1>
-      <p class="hint">选取付款资料，核对后填写 OA 并扫描发票。请在公司 OA 核对表单并正式提交。</p>
+      <p class="hint">选择文件夹后，助手在本机识别合同并匹配收款信息。核对后填入 OA，扫描并勾选本单发票，最后由你复核和提交。</p>
     </header>
     <form id="payment-form" autocomplete="off">
       <section class="panel" aria-labelledby="source-heading">
@@ -122,7 +133,7 @@
           </div>
           <div class="field half">
             <label for="payee">收款单位（必填）</label>
-            <input id="payee" name="payee" required>
+            <input id="payee" name="payee" placeholder="按供应商全称匹配银行" required>
           </div>
           <div class="field half">
             <label for="company">业务所属公司</label>
@@ -131,6 +142,29 @@
           <div class="field half">
             <label for="title">申请标题</label>
             <input id="title" name="title">
+          </div>
+          <div class="bank full grid">
+            <div class="bank-header full">
+              <h2>收款信息</h2>
+              <button id="refresh-bank" type="button">重新匹配</button>
+            </div>
+            <p class="hint full" role="status" id="bank-hint">填写收款单位后自动匹配银行维度表。</p>
+            <div id="bank-choices" class="field full" hidden>
+              <label for="bank-choice">选择本次收款账号</label>
+              <select id="bank-choice"></select>
+            </div>
+            <div class="field half">
+              <label for="bankName">收款银行名称（必填）</label>
+              <input id="bankName" name="bankName" placeholder="请填写开户银行及支行全称" required>
+            </div>
+            <div class="field half">
+              <label for="bankAccount">收款账号（必填）</label>
+              <input id="bankAccount" name="bankAccount" inputmode="numeric" placeholder="请核对完整账号" required spellcheck="false">
+            </div>
+            <label id="bank-review" class="confirm full" hidden>
+              <input id="bank-checked" type="checkbox">
+              <span>我已核对手工补充或修改的银行名称和完整账号。</span>
+            </label>
           </div>
           <div class="field">
             <label for="date">要求付款日期</label>
@@ -165,6 +199,10 @@
             <label for="currency">币种</label>
             <input id="currency" name="currency">
           </div>
+          <div class="field">
+            <label for="exchangeRate">汇率</label>
+            <input id="exchangeRate" name="exchangeRate" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,12})?" required>
+          </div>
           <div class="field full">
             <label for="notes">付款说明或合同条款</label>
             <textarea id="notes" name="notes" rows="2"></textarea>
@@ -175,11 +213,11 @@
       <section class="panel" aria-label="运行确认">
         <label class="confirm" for="confirmed">
           <input id="confirmed" name="confirmed" type="checkbox" required disabled>
-          <span>我已核对资料，确认本单尚未提交，允许上传至公司 OA。发票原件会作为 OA 附件，并送至发票云（我的票夹，inc.mypiaojia.com）扫描录入。</span>
+          <span>我已核对合同、收款信息和附件，确认本单尚未提交，允许上传至公司 OA。发票原件同时送至发票云（我的票夹，inc.mypiaojia.com）识别并勾选。助手不会保存或提交申请。</span>
         </label>
         <div class="actions">
           <p id="status" role="status">正在连接本机助手…</p>
-          <button id="run" type="submit" disabled>填入 OA 并扫描发票</button>
+          <button id="run" type="submit" disabled>填入 OA 并勾选发票</button>
         </div>
         <dl id="result" aria-label="OA 处理结果" hidden></dl>
       </section>
