@@ -1,5 +1,7 @@
 import { extname } from 'node:path';
 import { completeInvoiceScan } from './invoice-picker.mjs';
+import { lookupExpense } from './expense-history.mjs';
+import { formatCents } from './payment-data.mjs';
 
 const WORKFLOW = '对公付款申请流程';
 const CATALOG_PATH = '/spa/workflow/static/index.html';
@@ -12,9 +14,14 @@ const FIELD_LABELS = {
   payee: '收款单位', notes: '付款说明或合同条款',
   exchangeRate: '汇率',
 };
-const MANUAL_FIELDS = [
-  '核对收款银行及账号、应付单、费用分摊和实际付款金额',
-  '核对附件，确认后在 OA 保存或提交',
+const EXPENSE_FIELDS = [
+  ['8294', 'department', '业务费用部门', /费用归属部门|业务费用部门/],
+  ['8290', 'site', '站点', /站点/],
+  ['8291', 'brand', '品牌名称', /品牌/],
+  ['8292', 'shop', '店铺名称', /店铺/],
+  ['8293', 'productLine', '产品线', /产品线/],
+  ['9811', 'costDepartment', '费用承担部门', /费用归属部门|费用承担部门/],
+  ['8295', 'subject', '费用科目', /费用类型|费用科目/],
 ];
 const INVOICE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.pdf', '.ofd', '.xml']);
 
@@ -64,12 +71,13 @@ async function openPaymentForm(context, origin) {
   });
   await page.bringToFront();
   const content = visible(page.locator('.wf-req-form-content'));
-  if (!await content.first().isVisible()) {
+  for (let pass = 0; pass < 2 && !await content.first().isVisible(); pass++) {
     for (const name of ['流程图', '流程表单']) {
       await assertNewForm(page, origin);
       const tab = await requireOne(visible(page.getByRole('tab', { name, exact: true })), '没有找到 OA 流程表单标签。');
       await tab.click({ timeout: CONTROL_TIMEOUT });
     }
+    await content.first().waitFor({ state: 'visible', timeout: 1800 }).catch(() => {});
   }
   await requireOne(content, 'OA 对公付款表单未显示。');
   return page;
@@ -82,10 +90,10 @@ function centsText(value) {
   return `${whole.replace(/^0+(?=\d)/, '')}.${cents.padEnd(2, '0')}`;
 }
 
-async function defaultTitle(page, current) {
+async function applicantName(page) {
   const applicants = await visible(page.locator('td').filter({ hasText: /^\s*申请人\s*$/ })
     .locator('xpath=following-sibling::td[1]').locator('a')).allTextContents();
-  return applicants.length === 1 && current === `${WORKFLOW}-${applicants[0].trim()}`;
+  return applicants.length === 1 ? applicants[0].trim() : '';
 }
 
 async function fillText(page, selector, value, key) {
@@ -101,7 +109,7 @@ async function fillText(page, selector, value, key) {
   const input = await requireOne(visible(page.locator(selector)), '请在 OA 填写');
   const current = (await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim();
   if (equal(current, value)) return;
-  if (current && !(key === 'title' && await defaultTitle(page, current))) throw new Error('已有其他内容，原值已保留');
+  if (current && !(key === 'title' && current === `${WORKFLOW}-${await applicantName(page)}`)) throw new Error('已有其他内容，原值已保留');
   if (!await input.isEditable({ timeout: CONTROL_TIMEOUT })) throw new Error('请在 OA 填写');
   await input.fill(value, { timeout: CONTROL_TIMEOUT });
   await input.blur({ timeout: CONTROL_TIMEOUT });
@@ -124,6 +132,44 @@ async function choose(page, field, value) {
   if (chosen.length !== 1 || chosen[0] !== value) throw new Error('请核对 OA 已选项目');
 }
 
+// Limit searches and all confirmation actions to the opened lookup dialog.
+async function queryLookup(dialog, value, bankCode, detail) {
+  const buttons = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
+  const boxes = visible(dialog.getByRole('textbox').or(dialog.getByRole('searchbox')));
+  const advanced = visible(dialog.getByRole('button', { name: /^高级搜索$/ }));
+  let input = boxes;
+  let keyword = value;
+  if (bankCode && await advanced.count() === 1) {
+    if (!await buttons.count()) await advanced.click({ timeout: CONTROL_TIMEOUT });
+    // The quick search filters names. Only the labelled advanced field accepts the clearing code.
+    const label = visible(dialog.getByText(/^(?:银行)?联行号\s*[:：]?$/)
+      .and(dialog.locator(':not(thead, thead *)')));
+    input = visible(label.locator('xpath=ancestor::*[count(.//input[not(@type="hidden")])=1][1]')
+      .locator('input:not([type=hidden])'));
+    keyword = bankCode;
+  } else if (detail && await boxes.count() > 1 && await dialog.getByRole('columnheader', { name: '费用归属部门', exact: true }).count() === 1) {
+    input = boxes.first();
+  } else if (await boxes.count() !== 1) return;
+  await requireOne(input, '查询条件不唯一');
+  await input.fill(keyword, { timeout: CONTROL_TIMEOUT });
+  if (await buttons.count() === 1) await buttons.click({ timeout: CONTROL_TIMEOUT });
+  else await input.press('Enter', { timeout: CONTROL_TIMEOUT });
+}
+
+async function detailOption(dialog, value) {
+  // A different shop may have “其他” as its Kingdee code. Only match the name column.
+  const names = visible(dialog.locator('tbody tr > td:first-child').getByText(value, { exact: true })
+    .or(dialog.locator('tbody tr > td:first-child').and(dialog.getByText(value, { exact: true }))));
+  const option = await requireOne(names, '未找到唯一同名费用选项');
+  const columns = await dialog.getByRole('columnheader').allInnerTexts();
+  const enabled = columns.findIndex(label => label.trim() === '是否启用');
+  if (enabled >= 0) {
+    const cells = await option.locator('xpath=ancestor-or-self::tr[1]').locator('td').allInnerTexts();
+    if (cells[enabled]?.trim() !== '是') throw new Error('费用选项未启用或状态不明');
+  }
+  return option;
+}
+
 async function chooseLookup(page, field, dialogName, value, bankCode = '') {
   const scope = page.locator(`[data-fieldmark="${field}"]`);
   const selection = () => visible(scope.locator('.ant-select-selection__choice__content'))
@@ -138,24 +184,20 @@ async function chooseLookup(page, field, dialogName, value, bankCode = '') {
   try {
     const exactName = dialog.getByText(value, { exact: true });
     let options = visible(dialog.locator('.wea-url').and(exactName));
-    if (field === 'field10980') {
-      const search = visible(dialog.locator('input:is([type=search], [type=text], .ant-input)'));
-      if (await search.count() === 1) {
-        await search.fill(value, { timeout: CONTROL_TIMEOUT });
-        const query = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
-        if (await query.count() === 1) await query.click({ timeout: CONTROL_TIMEOUT });
-        else await search.press('Enter', { timeout: CONTROL_TIMEOUT });
-      }
+    if (field.includes('_')) {
+      await queryLookup(dialog, value, '', true);
+      options = await detailOption(dialog, value);
+    } else if (field === 'field10980') {
+      await queryLookup(dialog, value, bankCode, false);
       const rows = visible(dialog.getByRole('row').filter({ has: page.getByText(value, { exact: true }) }));
       await requireOne(exactName.filter({ visible: true }).first(), '查不到指定的收款银行名称');
       if (await rows.count()) {
-        const codes = (await rows.allInnerTexts()).flatMap(row => row.match(/(?<!\d)\d{12}(?!\d)/g) || []);
-        const matching = bankCode && codes.length
-          ? rows.filter({ has: page.getByText(bankCode, { exact: true }) }) : rows;
+        const matching = bankCode ? rows.filter({ has: page.getByText(bankCode, { exact: true }) }) : rows;
         const row = await requireOne(matching, '银行名称或行号无法唯一匹配');
-        options = visible(row.locator('.wea-url'));
-        if (await options.count() > 1) options = options.and(exactName);
+        options = visible(row.getByText(value, { exact: true }));
       }
+    } else if (!await options.count() && await visible(dialog.getByRole('textbox')).count() === 1) {
+      await queryLookup(dialog, value, '', false);
     }
     const option = await requireOne(options, '未找到唯一的同名选项，请在 OA 核对');
     await option.click({ timeout: CONTROL_TIMEOUT });
@@ -357,7 +399,7 @@ async function uploadAttachments(page, origin, attachments, beforeSend) {
   return names;
 }
 
-async function startInvoiceScan(page, origin, invoices, invoiceDetails, beforeSend, progress) {
+async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress) {
   await assertNewForm(page, origin);
   const scan = await requireOne(visible(page.locator('#oTable0_locked').getByText('发票扫描', { exact: true })), '没有找到采购明细的「发票扫描」入口。');
   await scan.click({ timeout: CONTROL_TIMEOUT });
@@ -375,38 +417,109 @@ async function startInvoiceScan(page, origin, invoices, invoiceDetails, beforeSe
     if (!isTrusted(new URL(frame.url()))) throw new Error(addressError);
   };
   const entry = await requireOne(visible(frame.getByText('发票录入', { exact: true })), '发票扫描窗口未显示「发票录入」。', 15000);
-  assertScanner();
-  await entry.click({ timeout: CONTROL_TIMEOUT });
-  const input = frame.locator('input[type="file"][multiple]');
-  await input.first().waitFor({ state: 'attached', timeout: CONTROL_TIMEOUT }).catch(() => { throw new Error('发票录入窗口未显示文件入口。'); });
-  if (await input.count() !== 1) throw new Error('没有找到唯一的发票录入入口。');
-  await assertNewForm(page, origin);
-  assertScanner();
-  beforeSend();
-  await input.setInputFiles(invoices, { timeout: CONTROL_TIMEOUT }).catch(() => {
-    throw new Error('未确认发票文件录入结果，请在当前 OA 窗口检查。');
-  });
-  const begin = await requireOne(visible(frame.getByText('开始识别', { exact: true })), '没有找到唯一的「开始识别」操作。');
-  await assertNewForm(page, origin);
-  assertScanner();
-  await begin.click({ timeout: CONTROL_TIMEOUT }).catch(() => {
-    throw new Error('未确认发票是否开始识别，请在当前 OA 窗口检查。');
-  });
-  await completeInvoiceScan({
-    page, frame, invoices, invoiceDetails, progress,
-    checkForm: () => assertNewForm(page, origin),
-    checkPicker: async () => {
-      await assertNewForm(page, origin);
-      assertScanner();
-      if (frame.isDetached() || !await frameElement.isVisible()) throw new Error('无法确认票夹窗口，请在 OA 核对。');
-    },
-  });
+  const checkPicker = async () => {
+    await assertNewForm(page, origin);
+    assertScanner();
+    if (frame.isDetached() || !await frameElement.isVisible()) throw new Error('无法确认票夹窗口，请在 OA 核对。');
+  };
+  async function upload(missing) {
+    await checkPicker();
+    await entry.click({ timeout: CONTROL_TIMEOUT });
+    const input = frame.locator('input[type="file"][multiple]');
+    await input.first().waitFor({ state: 'attached', timeout: CONTROL_TIMEOUT }).catch(() => { throw new Error('发票录入窗口未显示文件入口。'); });
+    if (await input.count() !== 1) throw new Error('没有找到唯一的发票录入入口。');
+    await checkPicker();
+    beforeSend();
+    await input.setInputFiles(missing, { timeout: CONTROL_TIMEOUT }).catch(() => {
+      throw new Error('未确认发票文件录入结果，请在当前 OA 窗口检查。');
+    });
+    const begin = await requireOne(visible(frame.getByText('开始识别', { exact: true })), '没有找到唯一的「开始识别」操作。');
+    await checkPicker();
+    await begin.click({ timeout: CONTROL_TIMEOUT }).catch(() => {
+      throw new Error('未确认发票是否开始识别，请在当前 OA 窗口检查。');
+    });
+  }
+  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, payee, progress, upload, checkPicker,
+    checkForm: () => assertNewForm(page, origin) });
 }
 
-export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments }, onProgress = () => {}) {
+async function invoiceRows(page, expected) {
+  const cells = await visible(page.locator('[data-fieldmark^="field10270_"]')).evaluateAll(nodes =>
+    nodes.map(node => {
+      const label = node.querySelector('.ant-select-selection__choice__content') || node;
+      return { id: node.dataset.fieldmark.split('_')[1], number: label.innerText.trim() || label.title || '' };
+    }));
+  const rows = cells.filter(cell => cell.number);
+  if (rows.length !== expected.size || new Set(rows.map(row => row.number)).size !== rows.length ||
+      rows.some(row => !/^\d+$/.test(row.id) || !expected.has(row.number))) {
+    throw new Error('OA 发票行已变化，已停止填写，请核对当前表单。');
+  }
+  return rows;
+}
+
+async function fillDetails(page, origin, fields, expected, payable, filled, manual, findExpense) {
+  await assertNewForm(page, origin);
+  const rows = await invoiceRows(page, expected);
+  const payeeIsCurrent = async () => fields.payee && filled.includes('收款单位') &&
+    (await page.locator('input#field6744').inputValue({ timeout: CONTROL_TIMEOUT })).trim() === fields.payee;
+  if (payable?.number && rows.length === 1 && await payeeIsCurrent()) {
+    const selector = '[data-fieldmark="field8727_' + rows[0].id + '"] input:not([type=hidden])';
+    try {
+      await fillText(page, selector, payable.number, 'payable');
+      filled.push('应付单号');
+    } catch {
+      manual.push('应付单号未能回填，已保留原值，请核对助手中的编号');
+    }
+  } else manual.push(payable?.number ? '应付单号无法确认对应行，请在 OA 核对' : payable?.reason || '在发票明细填写应付单号');
+
+  if (fields.company && filled.includes('业务所属公司') && await payeeIsCurrent() &&
+      await visible(page.locator('[data-fieldmark^="field8294_"]')).count()) {
+    const history = await findExpense({ applicant: await applicantName(page), company: fields.company, payee: fields.payee });
+    if (!history.values) manual.push(history.reason);
+    else {
+      for (const { id, number } of rows) {
+        for (const [code, key, label, dialog] of EXPENSE_FIELDS) {
+          await assertNewForm(page, origin);
+          if (!(await invoiceRows(page, expected)).some(row => row.number === number && row.id === id)) {
+            throw new Error('发票对应行变化，已暂停填写费用。');
+          }
+          try {
+            await chooseLookup(page, 'field' + code + '_' + id, dialog, history.values[key]);
+          } catch {
+            manual.push('发票尾号' + number.slice(-5) + '的' + label + '未核实，请复核该行费用归属');
+            break;
+          }
+          if (key === 'subject') filled.push('发票尾号' + number.slice(-5) + '的费用归属（参考' + history.count + '笔归档）');
+        }
+      }
+    }
+  } else manual.push('请在 OA 核对费用归属');
+
+  await assertNewForm(page, origin);
+  const finalRows = await invoiceRows(page, expected);
+  const total = [...expected.values()].reduce((sum, amount) => sum + amount, 0);
+  const target = fields.paymentAmount || formatCents(total);
+  const paid = visible(page.locator('[data-fieldmark="field6739"]'));
+  if (await paid.count() === 1 && centsText(await paid.innerText()) === centsText(target)) filled.push('付款金额已核对');
+  else manual.push('OA 付款金额与核对金额不一致或未显示，请核实');
+  for (const { id, number } of finalRows) {
+    const amount = visible(page.locator('[data-fieldmark="field8296_' + id + '"] input:not([type=hidden])'));
+    if (await amount.count() !== 1 || centsText(await amount.inputValue()) !== formatCents(expected.get(number))) {
+      manual.push('请核对发票尾号' + number.slice(-5) + '的本次分摊金额');
+    }
+  }
+}
+
+export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable },
+    onProgress = () => {}, findExpense = lookupExpense) {
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
   validateFiles(invoices, attachments);
+  const compact = value => value?.normalize('NFKC').replace(/\s+/gu, '');
+  if (invoiceDetails.some(i => i?.seller && compact(i.seller) !== compact(fields.payee) ||
+      i?.buyer && fields.company && compact(i.buyer) !== compact(fields.company))) {
+    throw new Error('发票购销方与申请公司或收款单位不一致，已暂停上传。');
+  }
   let filesMayHaveBeenSent = false;
   const progress = message => onProgress(message, { filesMayHaveBeenSent });
   const beforeSend = message => {
@@ -422,15 +535,20 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
     () => beforeSend('正在上传普通附件。'));
   if (invoices.length) {
     progress('正在打开 OA 发票扫描窗口。');
-    await startInvoiceScan(page, url.origin, invoices, invoiceDetails, () => beforeSend('正在将发票交给 OA 发票扫描识别。'), progress);
+    const expected = await startInvoiceScan(page, url.origin, invoices, invoiceDetails, fields.payee,
+      () => beforeSend('正在将缺少的发票交给 OA 发票扫描识别。'), progress);
     filled.push('发票扫描与勾选');
-    manual.push('逐张核对发票并填写本次分摊金额和应付单单号');
+    await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense);
   }
-  manual.push(...MANUAL_FIELDS);
+  await assertNewForm(page, url.origin);
+  manual.push('核对收款信息、分摊金额和附件');
+  // Return to the first visible column without touching any OA action button.
+  await page.locator('.wf-req-form-scroll, .excelDetailContent').evaluateAll(nodes =>
+    nodes.forEach(node => node.scrollTo(0, 0)));
   await page.bringToFront();
   return {
     filled, manual, attachmentNames, scanStarted: invoices.length > 0,
     scanVerified: invoices.length > 0, invoiceCount: invoices.length,
-    message: invoices.length ? `已核对 OA 明细中的 ${invoices.length} 张发票。请复核分摊金额、应付单及付款表单。` : '已准备 OA 表单。请在 OA 核对付款资料。',
+    message: `已停在 OA 页面，未保存、未提交。已核对 ${invoices.length} 张发票，请复核下列内容。`,
   };
 }

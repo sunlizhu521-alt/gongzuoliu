@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseContractPages } from './contract-reader.mjs';
+import { contractLineNotes } from './contract-notes.mjs';
 
 const box = (text, x, y, extra) => ({ text, x, y, h: 0.012, ...extra });
 const header = [
@@ -24,10 +25,10 @@ test('同一合同跨页，签署日期优先，不把换行名称、SKU 或交�
   assert.deepEqual(result, {
     isContract: true, number, month: '2024-03', totalCents: 120438,
     rows: [
-      { code: '00002', unit: '件', quantity: '3.5', amountCents: 438 },
-      { code: '/', unit: '套', quantity: '2', amountCents: 120000 },
+      { code: '00002', unit: '件', quantity: '3.5', amountCents: 438, name: '示例商品', price: '1.25', taxIncluded: true },
+      { code: '/', unit: '套', quantity: '2', amountCents: 120000, name: '', price: '600', taxIncluded: true },
     ],
-    term: null, warnings: [],
+    term: null, prepayment: '', warnings: [],
   });
 });
 
@@ -42,7 +43,54 @@ test('扫描件复读编号，兼容上下分开的表头、空编码与人民�
   assert.deepEqual(result.warnings, []);
   assert.equal(result.number, number);
   assert.equal(result.month, '2024-02');
-  assert.deepEqual(result.rows, [{ code: '', unit: '米', quantity: '1.25', amountCents: 1250 }]);
+  assert.deepEqual(result.rows, [{ code: '', unit: '米', quantity: '1.25', amountCents: 1250,
+    price: '10', taxIncluded: false, name: '' }]);
+  assert.equal(contractLineNotes([result]), '');
+});
+
+test('预付款比例只取明确的百分比，空值、冲突和其他条款不推断', () => {
+  const read = (...cells) => parseContractPages([cells]).prepayment;
+  const label = box('预付款比例', 0.45, 0.3);
+  assert.equal(read(label, box('0％', 0.64, 0.302)), '否');
+  assert.equal(read(box('预付款比例：0.00%', 0.5, 0.3)), '否');
+  assert.equal(read(box('预付比例为15.5%', 0.5, 0.3)), '是');
+  assert.equal(read(label, box('100%', 0.64, 0.3)), '是');
+  for (const text of ['', '0', 'O%', '101%', '-3%', '0%或10%', '账期', '支付违约金20%']) {
+    assert.equal(read(label, box(text, 0.64, 0.3)), '');
+  }
+  assert.equal(read(label, box('30%', 0.64, 0.33)), '');
+  assert.equal(read(label, box('0%', 0.64, 0.3), box('20%', 0.74, 0.3)), '');
+  assert.equal(read(label, box('0%', 0.64, 0.3), box('预付款比例：25%', 0.6, 0.4)), '');
+});
+
+test('说明逐行引用物料，保留英文间隔、含税单价精度和零值，忽略低可信名称与规格', () => {
+  const result = parseContractPages([[
+    box('合同编号：A01', 0.7, 0.1), ...header, box('规格型号', 0.4, 0.2),
+    ...row(0.31, 'A001', '个', '2', '1.005', '2.01'),
+    box('示例配件', 0.3, 0.30), box('Unit One', 0.3, 0.32), box('S', 0.4, 0.31),
+    ...row(0.36, '0004', '袋', '3', '0', '0'), box('误识别', 0.3, 0.35, { confidence: 0.3 }),
+    ...total('2.01'),
+  ]]);
+  const lines = 'A001（示例配件Unit One） 2个，含税单价1.005元/个，金额2.01元。\n0004 3袋，含税单价0.00元/袋，金额0.00元。';
+  assert.equal(contractLineNotes([result]), lines);
+  assert.equal(contractLineNotes([result, { ...result, number: 'A02' }]), '合同 A01\n' + lines + '\n合同 A02\n' + lines);
+});
+
+test('缺失、金额不符或字段被改写时不输出部分明细', () => {
+  const result = parseContractPages([[box('合同编号：B01', 0.7, 0.1), ...header,
+    ...row(0.3, 'A1', '件', '2', '3.5', '7'), ...total('7')]]);
+  assert.match(contractLineNotes([result]), /单价3.50元/);
+  const net = parseContractPages([[...header.map(b => b.text === '含税运单价' ? { ...b, text: '不含税单价' } : b),
+    ...row(0.3, 'A1', '件', '2', '3.5', '7'), ...total('7')]]);
+  assert.doesNotMatch(contractLineNotes([net]), /含税单价/);
+  assert.equal(contractLineNotes([]), '');
+  for (const change of [{ unit: '/' }, { unit: '' }, { quantity: '' }, { amountCents: null },
+    { price: '1.1' }, { price: '3.B' }, { code: '' }, { quantity: '-2' }]) {
+    assert.equal(contractLineNotes([{ ...result, rows: [{ ...result.rows[0], ...change }] }]), '');
+  }
+  for (const change of [{ rows: [] }, { totalCents: 699 }, { totalCents: null }, { number: '' }]) {
+    assert.equal(contractLineNotes([result, { ...result, number: 'B02', ...change }]), '');
+  }
 });
 
 test('不编造手写编号或无效日期，零金额与空值分开', () => {

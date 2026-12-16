@@ -1,4 +1,5 @@
 import { suggestPaymentDate } from './payment-date.mjs';
+import { contractLineNotes } from './contract-notes.mjs';
 
 export const INVOICE_EXTENSION = /\.(?:pdf|ofd|xml|png|jpe?g)$/i;
 export const MAX_INVOICE_BYTES = 20 * 1024 * 1024;
@@ -8,8 +9,9 @@ const copySuffix = /\s*\(\d+\)(?=\.[^.]+$)/u;
 function classify(name) {
   if (/^(?:(?:电子|数电)?发票|增值税.*发票|全电发票)/u.test(name)) return 'invoice';
   if (/^(?:采购)?合同/u.test(name)) return 'contract';
+  if (/^(?:套打[_\s-]*)?(?:标准)?应付单.*\.xlsx?$/iu.test(name)) return 'payable';
   if (/^(?:套打[_ -]*)?(?:采购)?入库单/u.test(name)) return 'receipt';
-  if (/^对账单/u.test(name)) return 'statement';
+  if (/对账单/u.test(name)) return 'statement';
   return 'other';
 }
 
@@ -64,7 +66,7 @@ function quantities(rows) {
 export function summarizeContracts(contracts) {
   const warnings = [];
   const unique = new Map();
-  const result = { order: '', contractAmount: '', notes: '', warnings };
+  const result = { order: '', contractAmount: '', notes: '', prepayment: '', warnings };
   if (!contracts.length) return result;
   let conflict = false;
   for (const [index, contract] of contracts.entries()) {
@@ -88,6 +90,8 @@ export function summarizeContracts(contracts) {
   if (numbered) result.order = [...unique.keys()].join('/');
   else warnings.push('合同编号不完整，请根据附件核对并补全合同/订单号。');
   if (conflict) return result;
+  // A deposit clause alone does not mean this application pays the deposit.
+  if (contracts.every(item => item.prepayment === '否')) result.prepayment = '否';
   const total = items.reduce((sum, item) => sum + item.totalCents, 0);
   if (items.some(item => !Number.isSafeInteger(item.totalCents) || item.totalCents < 0) || !Number.isSafeInteger(total)) {
     warnings.push('部分合同总金额无法确认，请核对全部合同后填写。');
@@ -108,10 +112,38 @@ export function summarizeContracts(contracts) {
   const crossYear = months[0].slice(0, 4) !== months.at(-1).slice(0, 4);
   const period = months.map(month => (crossYear ? month.slice(0, 4) + '年' : '') + Number(month.slice(5)) + '月').join('、');
   result.notes = `${period}合同，共${codes.size}个物料编码，总数量${quantity}，总金额${result.contractAmount}元。`;
+  const lines = contractLineNotes(items);
+  if (lines && result.notes.length + lines.length < 4000) result.notes += '\n' + lines;
+  else warnings.push(lines ? '合同明细超过说明栏长度，已保留汇总，请在附件核对明细。'
+    : '部分行的编码或单价未能核实，付款说明仅列汇总，请对照合同检查。');
   return result;
 }
 
-export async function inspectGroup(group, readInvoice, readContract) {
+// Only source verified header numbers from this batch. Never infer an invoice
+// allocation from the amount or order of several different invoices.
+export function matchPayables(batches, invoices, payee) {
+  const docs = batches.flatMap(batch => batch || []);
+  const numbers = docs.flatMap(doc => doc.number.split('/'));
+  const display = numbers.join('/');
+  const manual = reason => ({ display, reason, number: '' });
+  if (!batches.length) return manual('本组未提供应付单，请在 OA 手填。');
+  if (batches.some(batch => !batch?.length) || numbers.some(n => !/^AP\d+$/.test(n))) {
+    return manual('应付单未全部识别，暂不回填，请核对原件。');
+  }
+  if (numbers.length !== new Set(numbers).size) return manual('应付单编号重复，请核对后排除重复项。');
+  const same = str => str?.normalize('NFKC').replace(/\s+/gu, '');
+  if (!same(payee) || docs.some(doc => same(doc.supplier) !== same(payee))) return manual('应付单供应商和收款单位未能匹配。');
+  if (invoices.length !== 1) return manual('多张发票需逐行确认应付单归属，请按所列编号在 OA 分配。');
+  const invoice = invoices[0];
+  const total = docs.reduce((sum, doc) => sum + doc.grossCents, 0);
+  if (!invoice?.number || same(invoice.seller) !== same(payee) || !Number.isSafeInteger(total) ||
+      docs.some(doc => !Number.isSafeInteger(doc.grossCents) || doc.grossCents <= 0) || total !== invoice.grossCents) {
+    return manual('请核对应付单价税合计、发票金额和销方，暂不回填。');
+  }
+  return { number: display, display, reason: '供应商和价税合计已核对，将填入对应的发票明细。' };
+}
+
+export async function inspectGroup(group, readInvoice, readContract, readPayables) {
   const files = group.files.map(({ file, path, kind, manualKind }) => ({ file, path, kind, manualKind })).sort((a, b) =>
     Number(b.kind === 'invoice') - Number(a.kind === 'invoice')
     || Number(copySuffix.test(a.path)) - Number(copySuffix.test(b.path))
@@ -137,6 +169,14 @@ export async function inspectGroup(group, readInvoice, readContract) {
       }
     }
     if (entry.duplicateOf) continue;
+    if (kind === 'payable' && !entry.issue && readPayables) {
+      try {
+        entry.payables = await readPayables(file);
+      } catch (error) {
+        entry.issue = error.message || '应付单无法读取';
+        warnings.push(`${file.name}　${entry.issue}`);
+      }
+    }
     if (readContract && !entry.issue && (kind === 'contract' || (kind === 'other' && !entry.manualKind))
         && /\.(?:pdf|png|jpe?g)$/iu.test(file.name)) {
       try {

@@ -98,7 +98,7 @@
   <main>
     <header>
       <h1>对公付款OA提交</h1>
-      <p class="hint">选择文件夹后，助手在本机识别合同并匹配收款信息。核对后填入 OA，扫描并勾选本单发票，最后由你复核和提交。</p>
+      <p class="hint">选择资料文件夹，核对合同和收款信息。助手填好后停在 OA 页面，等待你复核，不会自动保存或提交。</p>
     </header>
     <form id="payment-form" autocomplete="off">
       <section class="panel" aria-labelledby="source-heading">
@@ -176,8 +176,9 @@
             <input id="order" name="order">
           </div>
           <div class="field">
-            <label for="apNumber">应付单单号（核对用）</label>
-            <input id="apNumber" name="apNumber">
+            <label for="payable-number">应付单号（取自单据编号）</label>
+            <input id="payable-number" readonly placeholder="未读取到编号" aria-describedby="payable-hint">
+            <p class="hint" id="payable-hint" role="status"></p>
           </div>
           <div class="field">
             <label for="gross">发票价税合计（元）</label>
@@ -190,7 +191,7 @@
           <div class="field">
             <label for="paymentAmount">本次付款金额（核对用）</label>
             <input id="paymentAmount" name="paymentAmount" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" aria-describedby="amount-hint">
-            <p class="hint" id="amount-hint">按本次申请填写，到 OA 逐张确认付款金额。</p>
+            <p class="hint" id="amount-hint">仅与 OA 自动计算的金额核对。助手不会改写分摊金额。</p>
           </div>
           <div class="field">
             <label for="prepayment">是否为预付款</label>
@@ -206,15 +207,16 @@
           </div>
           <div class="field full">
             <label for="notes">付款说明或合同条款</label>
-            <textarea id="notes" name="notes" rows="2"></textarea>
+            <textarea id="notes" name="notes" rows="4" maxlength="4000"></textarea>
           </div>
         </fieldset>
       </section>
 
       <section class="panel" aria-label="运行确认">
+        <p class="hint" style="margin-bottom:12px">应付单只在本机取号，不随普通附件上传。费用归属参考同一申请人、公司和收款单位的归档记录，记录不足或不一致时请在 OA 手填。</p>
         <label class="confirm" for="confirmed">
           <input id="confirmed" name="confirmed" type="checkbox" required disabled>
-          <span>我已核对合同、收款信息和附件，确认本单尚未提交，允许上传至公司 OA。发票原件同时送至发票云（我的票夹，inc.mypiaojia.com）识别并勾选。助手不会保存或提交申请。</span>
+          <span>我已核对本单尚未提交，允许把资料上传至公司 OA。助手先在我的票夹（inc.mypiaojia.com）匹配本单发票，缺少的发票再上传识别。填完停在 OA，不保存、不提交。</span>
         </label>
         <div class="actions">
           <p id="status" role="status">正在连接本机助手…</p>

@@ -9,15 +9,16 @@ import { chromium } from 'playwright';
 import { previewInvoice, readInvoice } from './invoice.mjs';
 import { readContract } from './contract-reader.mjs';
 import { lookupBank } from './bank-reader.mjs';
-import { INVOICE_EXTENSION, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
+import { readPayables } from './ap-reader.mjs';
+import { INVOICE_EXTENSION, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES, matchPayables } from './payment-data.mjs';
 import { preparePayment } from './payment-oa.mjs';
 
 const configFile = fileURLToPath(new URL('./local/settings.json', import.meta.url));
 const textFields = [
-  'payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'apNumber', 'prepayment', 'title',
+  'payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'prepayment', 'title',
   'exchangeRate', 'bankName', 'bankAccount', 'bankCode',
 ];
-const fieldLimits = { notes: 4000, order: 300, apNumber: 300 };
+const fieldLimits = { notes: 4000, order: 300 };
 
 function oaOrigin(input) {
   try {
@@ -83,7 +84,7 @@ async function readBytes(request, limit) {
   return Buffer.concat(chunks, size);
 }
 
-async function parsePayment(request, findBank) {
+async function parsePayment(request, findBank, parsePayables) {
   const contentType = request.headers['content-type'] ?? '';
   if (!contentType.startsWith('multipart/form-data;')) throw new Error('申请资料格式无效。');
   const body = await readBytes(request, MAX_PAYMENT_BYTES);
@@ -91,8 +92,9 @@ async function parsePayment(request, findBank) {
   const input = await validateFields(form, findBank);
   const invoiceFiles = form.getAll('invoice');
   const attachmentFiles = form.getAll('attachment');
+  const payableFiles = form.getAll('payable');
   if (!invoiceFiles.length) throw new Error('请至少选择一份需要扫描的发票。');
-  if (invoiceFiles.length + attachmentFiles.length > 100) throw new Error('请将资料拆分到对应申请，每单最多 100 份文件。');
+  if (invoiceFiles.length + attachmentFiles.length + payableFiles.length > 100) throw new Error('请将资料拆分到对应申请，每单最多 100 份文件。');
   const names = new Set();
   const digests = new Set();
   const invoiceFingerprints = new Set();
@@ -130,8 +132,15 @@ async function parsePayment(request, findBank) {
   }
   const invoices = await load(invoiceFiles, true);
   const attachments = await load(attachmentFiles, false);
+  const batches = [];
+  for (const file of await load(payableFiles, false)) {
+    if (!/\.xlsx?$/iu.test(file.name)) throw new Error('应付单须为 XLS 或 XLSX。');
+    try { batches.push(await parsePayables(file.buffer)); }
+    catch { batches.push(null); }
+  }
+  const payable = matchPayables(batches, invoiceDetails, input.fields.payee);
   // The original invoice is retained with supporting files as well as scanned into the invoice table.
-  return { ...input, invoices, invoiceDetails, attachments: [...attachments, ...invoices], invoiceFingerprints };
+  return { ...input, invoices, invoiceDetails, payable, attachments: [...attachments, ...invoices], invoiceFingerprints };
 }
 
 function send(response, code, value) {
@@ -141,13 +150,14 @@ function send(response, code, value) {
 
 export async function startPaymentServer({
   getContext, settingsPath = configFile, prepare = preparePayment,
-  findBank = lookupBank, parseContract = readContract,
+  findBank = lookupBank, parseContract = readContract, parsePayables = readPayables,
 } = {}) {
   const filenames = new Map([
     ['/', ['payment.html', 'text/html']],
     ['/payment-ui.mjs', ['payment-ui.mjs', 'text/javascript']],
     ['/payment-data.mjs', ['payment-data.mjs', 'text/javascript']],
     ['/payment-date.mjs', ['payment-date.mjs', 'text/javascript']],
+    ['/contract-notes.mjs', ['contract-notes.mjs', 'text/javascript']],
   ]);
   for (const [route, [file, mime]] of filenames) {
     filenames.set(route, [await readFile(new URL(file, import.meta.url)), mime]);
@@ -185,6 +195,11 @@ export async function startPaymentServer({
       if (!payee || payee.length > 200) throw new Error('请核对收款单位全称。');
       return send(response, 200, await findBank(payee));
     }
+    if (request.method === 'POST' && request.url === '/api/payable') {
+      const name = decodeURIComponent(request.headers['x-file-name'] ?? '');
+      if (!/^[^/\\\u0000-\u001f]+\.xlsx?$/iu.test(name)) throw new Error('应付单须为 XLS 或 XLSX。');
+      return send(response, 200, await parsePayables(await readBytes(request, MAX_PAYMENT_BYTES)));
+    }
     if (request.method === 'POST' && request.url === '/api/contract') {
       const name = decodeURIComponent(request.headers['x-file-name'] ?? '');
       if (!/^[^/\\\u0000-\u001f]+\.(?:pdf|jpe?g|png)$/i.test(name)) throw new Error('请选择 PDF、JPG 或 PNG 合同。');
@@ -197,7 +212,7 @@ export async function startPaymentServer({
     if (accepting || status.state === 'running') return send(response, 409, { error: '正在处理上一单。' });
     accepting = true;
     try {
-      const { invoiceFingerprints, ...input } = await parsePayment(request, findBank);
+      const { invoiceFingerprints, ...input } = await parsePayment(request, findBank, parsePayables);
       if ([...invoiceFingerprints].some(key => attempted.has(key))) {
         return send(response, 409, { error: '本次启动已处理过其中的发票，请到 OA 核对票夹和付款单。' });
       }

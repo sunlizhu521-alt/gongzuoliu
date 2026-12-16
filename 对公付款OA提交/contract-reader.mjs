@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { rowTotal } from './contract-notes.mjs';
 
 const pdfPackage = import.meta.resolve('pdfjs-dist/package.json');
 const ocrSource = fileURLToPath(new URL('./contract-ocr.swift', import.meta.url));
@@ -66,13 +67,6 @@ function cents(text) {
   const [whole, fraction = ''] = value.split('.');
   const result = Number(whole + fraction.padEnd(2, '0').slice(0, 2));
   return Number.isSafeInteger(result) ? result : null;
-}
-
-function rowTotal(quantity, price) {
-  const places = value => value.split('.')[1]?.length ?? 0;
-  const scale = 10n ** BigInt(places(quantity) + places(price));
-  const product = BigInt(quantity.replace('.', '')) * BigInt(price.replace('.', ''));
-  return Number((100n * product + scale / 2n) / scale);
 }
 
 function sameLine(a, b) {
@@ -170,15 +164,37 @@ function paymentTerm(pages) {
   return terms.size === 1 ? [...terms.values()][0] : null;
 }
 
+function prepaymentFlag(pages) {
+  const percentages = new Set();
+  for (const boxes of pages) {
+    for (const box of boxes) {
+      const label = /^预付(?:款)?比例(?:为|:)?(.*)$/u.exec(box.text);
+      if (!label) continue;
+      const rest = boxes.filter(b => b.x > box.x && sameLine(b, box)).sort((a, b) => a.x - b.x);
+      const value = label[1] || rest[0]?.text || '';
+      if (rest.slice(label[1] ? 0 : 1).some(b => b.text.includes('%'))) return '';
+      const percent = /^(\d{1,3}(?:\.\d{1,6})?)%$/u.exec(value);
+      if (!percent || Number(percent[1]) > 100) return '';
+      percentages.add(Number(percent[1]));
+    }
+  }
+  return percentages.size === 1 ? (percentages.has(0) ? '否' : '是') : '';
+}
+
 function tableHeader(boxes, quantity) {
   const nearby = boxes.filter(b => Math.abs(b.y - quantity.y) <= 1.3 * Math.max(quantity.h, b.h));
   const at = pattern => nearby.find(b => pattern.test(b.text))?.x;
   const unit = at(/^单?位$/u);
-  const price = at(/单价/u);
+  const priceLabel = nearby.find(b => /单价/u.test(b.text));
+  const price = priceLabel?.x;
+  const taxIncluded = /^含税/u.test(priceLabel?.text || '');
   const amount = at(/总金|^金额/u);
   const code = at(/^(?:(?:物料|产品).|[编編])[码號号碼]$/u);
   if (!(unit < quantity.x && quantity.x < amount && code < unit)) return null;
-  return { code, unit, quantity: quantity.x, price, amount };
+  const name = at(/^(?:.料名称|产品名称|商品名称|品名)$/u);
+  const right = at(/^(?:规格|型号|SKU)/iu) || unit;
+  const nameGap = Math.min(name - code, right - name);
+  return { code, unit, quantity: quantity.x, price, amount, taxIncluded, name, nameGap };
 }
 
 // Anchor rows on the quantity column. Names, models and notes often wrap
@@ -187,6 +203,7 @@ function readTable(pages, warnings) {
   const rows = [];
   let columns;
   for (const boxes of pages) {
+    const anchors = [];
     for (const box of boxes) {
       if (/^[数數]量$/u.test(box.text)) {
         columns = tableHeader(boxes, box);
@@ -208,7 +225,20 @@ function readTable(pages, warnings) {
       const price = decimal(cell(columns.price));
       const mismatch = price && amountCents !== null && rowTotal(quantity, price) !== amountCents;
       if (mismatch) warnings.push('单价乘数量与行金额不符，请核对明细数量。');
-      rows.push({ code, quantity: mismatch ? '' : quantity, unit, amountCents });
+      const row = { code, quantity: mismatch ? '' : quantity, unit, amountCents, price,
+        taxIncluded: columns.taxIncluded, name: '' };
+      rows.push(row);
+      anchors.push({ row, box, columns });
+    }
+    // A name can wrap onto several lines. Stop at the midpoint between
+    // adjacent quantity cells and discard low-confidence OCR fragments.
+    for (const [i, { row, box, columns: col }] of anchors.entries()) {
+      if (!(col.nameGap > 0)) continue;
+      const top = i ? (anchors[i - 1].box.y + box.y) / 2 : 0;
+      const bottom = i + 1 < anchors.length ? (anchors[i + 1].box.y + box.y) / 2 : 1;
+      row.name = boxes.filter(b => b.y > top && b.y < bottom && Math.abs(b.x - col.name) < col.nameGap * 0.4 &&
+        Math.abs(b.y - box.y) <= 2 * Math.max(b.h, box.h) && (b.confidence ?? 1) >= 0.5 &&
+        !/名称$|^品名$|^\/$/u.test(b.text)).map(b => b.original || b.text).join('');
     }
   }
   return rows;
@@ -218,7 +248,7 @@ function readTable(pages, warnings) {
 function splitHeaders(box) {
   const text = clean(box.text);
   const parts = text.split(/(?<=单价)(?=(?:含税运?)?总金)|(?<=单位)(?=数量)/u);
-  if (parts.length !== 2 || !box.w) return [{ ...box, text }];
+  if (parts.length !== 2 || !box.w) return [{ ...box, text, original: box.text.trim().replace(/\s+/gu, ' ') }];
   return parts.map((part, i) => ({ ...box, text: part, x: box.x + (i ? 1 : -1) * box.w / 4 }));
 }
 
@@ -242,7 +272,8 @@ export function parseContractPages(pages) {
   } else if (totalCents !== null && rows.reduce((sum, row) => sum + row.amountCents, 0) !== totalCents) {
     warnings.push('合同明细与合计金额不一致，请按原件核对。');
   }
-  return { isContract, number, month, totalCents, rows, term: paymentTerm(normalized), warnings: unique(warnings) };
+  return { isContract, number, month, totalCents, rows, term: paymentTerm(normalized),
+    prepayment: prepaymentFlag(normalized), warnings: unique(warnings) };
 }
 
 export async function readContract(bytes, filename) {

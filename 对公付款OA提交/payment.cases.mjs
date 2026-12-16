@@ -6,12 +6,34 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseInvoiceRows } from './invoice.mjs';
 import { startPaymentServer } from './payment-assistant.mjs';
-import { formatCents, groupFiles, inspectGroup, summarizeContracts } from './payment-data.mjs';
+import { formatCents, groupFiles, inspectGroup, matchPayables, summarizeContracts } from './payment-data.mjs';
 
 function localFile(path, content = path) {
   const file = new File([content], path.split('/').at(-1));
   return Object.assign(file, { webkitRelativePath: path });
 }
+
+test('应付单按文件自然顺序、工作表和表头顺序连接，单据编号不取自文件名', async () => {
+  const [group] = groupFiles(['套打_应付单_10.XLS', '套打_应付单_2.xlsx', '套打_采购入库单_1.XLS', '发票.pdf']
+    .map(name => localFile('示例/' + name)));
+  const seller = '样例零件厂';
+  const invoice = { number: '12345678901234567890', seller, grossCents: 650 };
+  const report = await inspectGroup(group, async () => invoice, null, async file => file.name.endsWith('XLS')
+    ? [{ number: 'AP00011', supplier: seller, grossCents: 350 }]
+    : [{ number: 'AP00002/AP00004', supplier: seller, grossCents: 100 }, { number: 'AP00010', supplier: seller, grossCents: 200 }]);
+  const docs = report.files.filter(item => item.kind === 'payable').map(item => item.payables);
+  assert.equal(docs.length, 2);
+  assert.equal(matchPayables(docs, [invoice], seller).number, 'AP00002/AP00004/AP00010/AP00011');
+  for (const bad of [[], [null], [...docs, null], [docs[0], docs[0]], [[{ ...docs[1][0], grossCents: 0 }]],
+      [[{ ...docs[1][0], grossCents: 650, supplier: '另一家公司' }]]]) {
+    assert.equal(matchPayables(bad, [invoice], seller).number, '');
+  }
+  const multiple = matchPayables(docs, [invoice, invoice], seller);
+  assert.equal(multiple.number, '');
+  assert.equal(multiple.display, 'AP00002/AP00004/AP00010/AP00011');
+  assert.equal(matchPayables(docs, [{ ...invoice, grossCents: 651 }], seller).number, '');
+  assert.equal(matchPayables(docs, [invoice], '其它单位').number, '');
+});
 
 test('groups archived supplier folders, keeps one exact copy, and sums only identified invoices', async () => {
   const files = [
@@ -80,6 +102,16 @@ test('contract notes use unique codes, all line quantities, precise units and si
   assert.match(result.warnings.join(''), /重复/);
   const equalAmount = summarizeContracts([sample, { ...sample, number: 'SAMPLE03', month: '2025-11' }]);
   assert.equal(equalAmount.notes, '2025年11月、2026年11月合同，共2个物料编码，总数量1800根，总金额3600.00元。');
+});
+
+test('核对过的合同逐行追加，重复合同只计一次，预付比例不明确时不代选', () => {
+  const priced = { ...sample, prepayment: '否', rows: sample.rows.map(r => ({ ...r, price: '2', taxIncluded: true })) };
+  const result = summarizeContracts([priced, priced]);
+  assert.equal(result.prepayment, '否');
+  assert.equal(result.notes.split('\n').length, 3);
+  assert.match(result.notes, /010 500根，含税单价2.00元\/根，金额1000.00元/);
+  assert.equal(summarizeContracts([priced, sample]).prepayment, '');
+  assert.equal(summarizeContracts([{ ...priced, prepayment: '是' }]).prepayment, '');
 });
 
 test('missing or conflicting data never silently produces a partial contract summary', () => {

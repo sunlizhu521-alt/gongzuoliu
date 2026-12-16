@@ -1,4 +1,4 @@
-import { formatCents, groupFiles, INVOICE_EXTENSION, inspectGroup, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
+import { formatCents, groupFiles, INVOICE_EXTENSION, inspectGroup, matchPayables, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
 import { termLabel } from './payment-date.mjs';
 
 const $ = id => document.getElementById(id);
@@ -18,7 +18,7 @@ const fileRows = $('file-rows');
 const oaUrl = $('oaUrl');
 const gross = $('gross');
 const token = location.hash.slice(1);
-const fields = ['payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'apNumber', 'prepayment', 'title', 'exchangeRate', 'bankName', 'bankAccount'];
+const fields = ['payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'prepayment', 'title', 'exchangeRate', 'bankName', 'bankAccount'];
 const bankChoice = $('bank-choice');
 const bankHint = $('bank-hint');
 const bankChecked = $('bank-checked');
@@ -26,7 +26,7 @@ let lookupVersion = 0;
 let lookupTimer;
 let lookingUp = false;
 let bankOptions = [];
-const kinds = { invoice: '发票', contract: '合同', receipt: '入库单', statement: '对账单', other: '其他资料' };
+const kinds = { invoice: '发票', contract: '合同', payable: '应付单（取号）', receipt: '入库单', statement: '对账单', other: '其他资料' };
 const states = {
   idle: '选择资料并核对后运行。',
   running: '正在处理，请查看 OA 窗口。',
@@ -146,6 +146,15 @@ function eligibleEntries() {
   return (active?.report?.files ?? []).filter(item => !item.duplicateOf);
 }
 
+function updatePayable() {
+  const entries = eligibleEntries();
+  const result = matchPayables(entries.filter(e => e.kind === 'payable').map(e => e.payables),
+    entries.filter(e => e.kind === 'invoice').map(e => e.invoice), $('payee').value);
+  $('payable-number').value = result.display;
+  $('payable-hint').textContent = result.reason;
+  $('payable-hint').classList.toggle('issue', !result.number);
+}
+
 function isHistorical(group) {
   return group.historic || group.files.some(({ file, path }) => [path, file.webkitRelativePath].some(value =>
     (value || '').split('/').slice(0, -1).some(part => /^已提交oa$/iu.test(part.normalize('NFKC').replace(/\s+/gu, '')))));
@@ -235,6 +244,7 @@ function setSummary(message, notices = []) {
 
 function invoiceInfo(item) {
   if (item?.duplicateOf) return '同内容文件已纳入，本件跳过';
+  if (item?.payables) return item.payables.map(doc => doc.number + ' · ' + formatCents(doc.grossCents) + ' 元').join('，');
   if (!item?.invoice) return item?.issue || '';
   const { number, date, grossCents } = item.invoice;
   const info = [number, date, Number.isSafeInteger(grossCents) ? `${formatCents(grossCents)} 元` : '金额待核对'];
@@ -328,14 +338,17 @@ function showDateHint(paymentDate) {
 }
 
 function fillSuggestions(draft, report) {
-  const { order, contractAmount, notes } = report.contract;
-  const suggestions = { payee: report.seller || '', company: report.buyer || '', order, contractAmount, notes, date: report.paymentDate.date };
+  const { order, contractAmount, notes, prepayment } = report.contract;
+  const fullAmount = prepayment === '否' && formatCents(report.grossCents) === contractAmount && report.grossCents > 0;
+  const suggestions = { payee: report.seller || '', company: report.buyer || '', order, contractAmount, notes, prepayment,
+    date: report.paymentDate.date, paymentAmount: fullAmount ? contractAmount : '' };
   for (const [name, value] of Object.entries(suggestions)) {
     const input = $(name);
     if (input.value === (draft.suggestions[name] ?? '')) input.value = value;
   }
   draft.suggestions = suggestions;
   showDateHint(report.paymentDate);
+  updatePayable();
   matchBank({ preserve: true });
   gross.value = Number.isSafeInteger(report.grossCents) ? formatCents(report.grossCents) : '';
 }
@@ -355,7 +368,7 @@ async function analyse(draft) {
       const warnings = data.warnings.filter(message => !(edits.number && message.startsWith('合同编号')) &&
         !(edits.month && message.includes('签署月份')));
       return { ...data, ...edits, warnings };
-    });
+    }, file => api('/api/payable', { method: 'POST', body: file, headers: { 'x-file-name': encodeURIComponent(file.name) } }));
     draft.report = report;
     fillSuggestions(draft, report);
     const eligible = eligibleEntries();
@@ -389,6 +402,7 @@ function openGroup(index) {
   bankChecked.checked = false;
   if (active) active.values = captureFields();
   $('date-hint').textContent = '';
+  $('payable-number').value = $('payable-hint').textContent = '';
   active = drafts[index] ?? null;
   for (const name of fields) $(name).value = active?.values[name] ?? '';
   gross.value = '';
@@ -424,7 +438,10 @@ folder.addEventListener('change', () => {
 
 groups.addEventListener('change', () => openGroup(Number(groups.value)));
 $('date').addEventListener('input', () => showDateHint(active.report.paymentDate));
-$('payee').addEventListener('input', () => matchBank({ debounce: true }));
+$('payee').addEventListener('input', () => {
+  updatePayable();
+  matchBank({ debounce: true });
+});
 $('refresh-bank').addEventListener('click', () => matchBank());
 bankChoice.addEventListener('change', () => {
   active.chosenBank = bankChoice.value ? bankOptions[Number(bankChoice.value)] : null;
@@ -459,7 +476,7 @@ form.addEventListener('submit', async event => {
     bankCode: bank?.bankCode || '', bankManual: !bank && bankChecked.checked, bankChosen: bankOptions.length > 1,
   }));
   for (const item of eligibleEntries()) {
-    data.append(item.kind === 'invoice' ? 'invoice' : 'attachment', item.file, item.file.name);
+    data.append(['invoice', 'payable'].includes(item.kind) ? item.kind : 'attachment', item.file, item.file.name);
   }
 
   confirmed.checked = false;

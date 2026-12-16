@@ -14,6 +14,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   const calls = [];
   const server = await startPaymentServer({
     settingsPath: join(dir, 'settings.json'), getContext: () => ({}),
+    parsePayables: async () => [{ number: 'AP00042/AP00050', supplier: '乙', grossCents: 2100 }],
     prepare: async (_, input) => {
       calls.push(input);
       return { scanVerified: true, invoiceCount: 1, message: '已核对' };
@@ -23,7 +24,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
       warnings: [],
     }),
     parseContract: async () => ({
-      isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [],
+      isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [], prepayment: '否',
       term: { days: 30, workdays: true, source: '收到发票后30个工作日内付款' },
       rows: [{ code: '001', unit: '个', quantity: '7', amountCents: 2100 }],
     }),
@@ -42,6 +43,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
     const folder = join(dir, name);
     await mkdir(folder);
     await writeFile(join(folder, '合同.pdf'), 'sample');
+    await writeFile(join(folder, '套打_应付单_示例.XLS'), 'sample AP');
     await writeFile(join(folder, '发票.xml'), '<Invoice><InvoiceDate>2026-12-09</InvoiceDate></Invoice>');
     await at('folder').setInputFiles(folder);
     await wait('order', 'SAMPLE20261201');
@@ -51,6 +53,10 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await wait('bankAccount', primary.bankAccount);
   assert.ok(await at('confirmed').isDisabled());
   await load('待处理');
+  await wait('payable-number', 'AP00042/AP00050');
+  await wait('prepayment', '否');
+  assert.ok(await at('payable-number').evaluate(e => e.readOnly));
+  await at('prepayment').selectOption('是');
   await wait('date', '2027-01-21');
   assert.match(await at('date-hint').innerText(), /2026-12-09 \+ 30 个工作日 = 2027-01-21/);
   assert.equal(await at('exchangeRate').inputValue(), '1');
@@ -105,5 +111,9 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(calls[0].fields.notes, '人工复核的说明');
   assert.equal(calls[0].fields.order, 'SAMPLE-NEW');
   assert.equal(calls[0].fields.date, '2027-01-19');
+  assert.equal(calls[0].fields.prepayment, '是');
+  assert.equal(calls[0].payable.display, 'AP00042/AP00050');
+  assert.equal(calls[0].payable.number, '');
+  assert.deepEqual(calls[0].attachments.map(file => file.name), ['合同.pdf', '发票.xml']);
   assert.deepEqual(errors, []);
 });

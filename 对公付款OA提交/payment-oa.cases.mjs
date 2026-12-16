@@ -3,6 +3,7 @@ import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
 import { preparePayment } from './payment-oa.mjs';
 import { suggestPaymentDate } from './payment-date.mjs';
+import { matchPayables } from './payment-data.mjs';
 
 const oaUrl = 'https://oa-payment.test/';
 const requestUrl = '/spa/workflow/static4form/index.html#/main/workflow/req?iscreate=1&workflowid=315';
@@ -37,7 +38,7 @@ const invoiceDetails = [
 ];
 const unrelated = { number: '33333333333333333333', grossCents: 14250 };
 
-function scanner({ resultText = '识别完成，成功2张，失败0张', imported = invoiceDetails,
+function scanner({ existing = false, resultText = '识别完成，成功2张，失败0张', imported = invoiceDetails,
   tickets = [unrelated, invoiceDetails[1], invoiceDetails[0]], preselected = '', filterOnly = false, masked = false } = {}) {
   const table = (list, picker) => `
     <table><thead><tr><th>选择</th><th>发票号码</th><th>发票金额</th></tr></thead>
@@ -110,6 +111,7 @@ function scanner({ resultText = '识别完成，成功2张，失败0张', import
         recount();
       };
       list.onchange = recount;
+      if (${existing}) { list.hidden = false; recount(); }
       document.querySelector('#confirm').onclick = () => {
         window.steps.push('picker');
         window.parent.postMessage(checked().map(tr => [identities.get(tr), tr.cells[2].textContent.slice(1)]), '${new URL(oaUrl).origin}');
@@ -117,13 +119,39 @@ function scanner({ resultText = '识别完成，成功2张，失败0张', import
     </script>`;
 }
 
-function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], priorAccount = '', priorRate = '', incorrectDetail = false } = {}) {
+const profile = {
+  department: '生产部', site: '其他', brand: '其他品牌', shop: '其他',
+  productLine: '其他', costDepartment: '生产部', subject: '材料采购',
+};
+
+function expenseControls(manualNumber, oldBrand) {
+  return `<div data-fieldmark="field8727_0"><input value="${manualNumber}"></div>
+    <div data-fieldmark="field8296_0"><input value="142.50"></div>
+    <div data-fieldmark="field6739">142.50</div>
+    ${[
+      ['8294', '费用归属部门', profile.department], ['8290', '站点', profile.site],
+      ['8291', '品牌名称', profile.brand], ['8292', '店铺名称', profile.shop],
+      ['8293', '产品线', profile.productLine], ['9811', '费用承担部门', profile.costDepartment],
+      ['8295', '费用类型', profile.subject],
+    ].map(([id, title, value]) => `<div data-fieldmark="field${id}_0">
+      <span class="ant-select-selection__choice__content">${id === '8291' ? oldBrand : ''}</span>
+      <button type="button" class="lookup-open">选择</button>
+      <section role="dialog" aria-label="样本--${title}" hidden>
+        <input type="text">${id === '8294' ? '<input type="text"><button type="button" class="dept">搜 索</button>' : ''}
+        <table><thead><tr><th>${title}</th><th>编码</th><th>是否启用</th></tr></thead><tbody hidden>
+          <tr><td><span class="wea-url">无关选项</span></td><td>其他</td><td>是</td></tr>
+          <tr><td><span class="wea-url">${value}</span></td><td>CODE</td><td>是</td></tr>
+        </tbody></table><button type="button" class="cancel">取消</button>
+      </section></div>`).join('')}`;
+}
+
+function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], priorAccount = '', priorRate = '', incorrectDetail = false } = {}) {
   return `<!doctype html><meta charset="utf-8"><title>创建 - ${title}</title>
     <button type="button" role="tab">流程图</button><button type="button" role="tab" id="form">流程表单</button>
     <div class="wf-req-form-content" style="display:none">
       <table><tbody><tr><td>申请人</td><td><a href="#">示例申请人</a></td></tr></tbody></table>
       <input id="requestname" value="${title}-示例申请人">
-      <input id="field6722" value="原有订单">
+      <input id="field6722" value="${existing ? '' : '原有订单'}">
       <input id="field6735"><input id="field6744"><textarea id="field6747"></textarea>
       <input id="field6739" value="${paid}"><input id="field6738" value="${priorRate}">
       <input id="field6746" value="${priorAccount}">
@@ -131,8 +159,10 @@ function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment
       <div data-fieldmark="field10980">
         <span class="ant-select-selection__choice__content"></span><button class="lookup-open">浏览</button>
         <section role="dialog" aria-label="示例－收款银行名称" hidden>
-          <input type="text" id="search"><button class="query">查询</button>
-          <table hidden><tbody>${bankOptions.map(([name, code]) =>
+          <input type="text" id="search">
+          ${existing ? '<button class="advanced">高级搜索</button><div hidden><span>联行号：</span><input id="code"></div>' : ''}
+          <button class="query" ${existing ? 'hidden' : ''}>查询</button>
+          <table hidden><thead><tr><th>银行名称</th><th>联行号</th></tr></thead><tbody>${bankOptions.map(([name, code]) =>
             `<tr><td class="wea-url">${name}</td><td>${code}</td></tr>`).join('')}</tbody></table>
           <button type="button" class="cancel">取消</button>
         </section>
@@ -150,6 +180,7 @@ function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment
       </div>
       <div data-fieldmark="field6748"><button type="button">附件</button><input type="file" hidden><div class="wea-upload-list">${attachment}</div></div>
       <div id="oTable0_locked"><button type="button" id="scan">发票扫描</button></div>
+      ${existing ? expenseControls(priorAP, priorBrand) : ''}
     </div>
     <button type="button" id="save">保存</button><button type="button" id="submit">提交</button>
     <script>
@@ -174,8 +205,27 @@ function request({ scannerUrl = trustedScanner, type = '', paid = '', attachment
           dialog.hidden = true;
         };
       }
+      if (${existing}) {
+        document.querySelector('.advanced').onclick = () => {
+          document.querySelector('#code').parentElement.hidden = false;
+          document.querySelector('.query').hidden = false;
+        };
+        for (const dialog of document.querySelectorAll('[data-fieldmark$="_0"] section')) {
+          const input = dialog.querySelector('input');
+          const search = () => {
+            if (input.value === dialog.querySelector('tbody tr:last-child span').textContent) dialog.querySelector('tbody').hidden = false;
+          };
+          if (dialog.querySelector('.dept')) dialog.querySelector('.dept').onclick = search;
+          else input.onkeydown = e => { if (e.key === 'Enter') search(); };
+        }
+        document.querySelector('[data-fieldmark=field8294_0] tbody tr:last-child span').addEventListener('click', () => {
+          document.querySelector('[data-fieldmark=field9811_0] span').textContent = '生产部';
+        });
+      }
       document.querySelector('.query').onclick = () => {
-        if (document.querySelector('#search').value === '示例银行支行') document.querySelector('[role=dialog] table').hidden = false;
+        if (${existing} ? document.querySelector('#code').value === '012345678901' : document.querySelector('#search').value === '示例银行支行') {
+          document.querySelector('[role=dialog] table').hidden = false;
+        }
       };
       window.onmessage = event => {
         if (event.origin !== '${new URL(trustedScanner).origin}') return;
@@ -370,6 +420,38 @@ test('stops before upload when bank account conflicts', async t => {
 });
 
 const payment = { oaUrl, fields, invoices: [file('A.pdf'), file('B.pdf')], invoiceDetails, attachments: [] };
+
+for (const preserve of [false, true]) {
+  test('existing ticket, advanced bank search and multiple AP numbers ' + (preserve ? 'preserve manual values' : 'stop at the editable OA form'), async t => {
+    const context = await scenario(t, { existing: true, priorAP: preserve ? '人工已填' : '', priorBrand: preserve ? '人工品牌' : '' });
+    const bill = { ...invoiceDetails[0], seller: fields.payee };
+    const payable = matchPayables([[{ number: 'AP00001', supplier: fields.payee, grossCents: 10000 }],
+      [{ number: 'AP00003', supplier: fields.payee, grossCents: 4250 }]], [bill], fields.payee);
+    const result = await preparePayment(context, {
+      oaUrl, fields: { ...fields, paymentAmount: '142.50' }, invoices: [file('票.pdf')], invoiceDetails: [bill],
+      attachments: [file('合同.pdf'), file('票.pdf')], payable,
+    }, undefined, async query => {
+      assert.deepEqual(query, { payee: fields.payee, company: fields.company, applicant: '示例申请人' });
+      return { values: profile, count: 2 };
+    });
+    const form = context.pages().find(page => page.url().includes('static4form/'));
+    const frame = form.frames().find(frame => frame.url() === trustedScanner);
+    assert.deepEqual(await frame.evaluate(() => window.scans), []);
+    assert.deepEqual(await frame.evaluate(() => window.steps), ['picker']);
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 2 });
+    assert.ok(await form.locator('#field6747').isEditable());
+    assert.ok(result.filled.includes('付款金额已核对'));
+    assert.equal(await form.locator('[data-fieldmark="field8727_0"] input').inputValue(), preserve ? '人工已填' : 'AP00001/AP00003');
+    const selected = id => form.locator('[data-fieldmark="field' + id + '_0"] .ant-select-selection__choice__content').innerText();
+    assert.equal(await selected('8291'), preserve ? '人工品牌' : '其他品牌', result.manual.join(' '));
+    if (!preserve) {
+      assert.deepEqual(await Promise.all(['8294','8290','8291','8292','8293','9811','8295'].map(selected)), Object.values(profile));
+      assert.ok(result.filled.includes('应付单号'));
+      assert.equal(result.manual.length, 1);
+    } else assert.ok(result.manual.some(text => text.includes('保留原值')));
+    assert.match(result.message, /未保存、未提交/);
+  });
+}
 
 test('can use the verified recognition table for image invoices, also across filtered results', async t => {
   const context = await scenario(t, { filterOnly: true });
