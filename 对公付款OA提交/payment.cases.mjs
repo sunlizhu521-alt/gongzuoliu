@@ -1,17 +1,54 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseInvoiceRows } from './invoice.mjs';
-import { startPaymentServer } from './payment-assistant.mjs';
+import { approveBrowser, startPaymentServer } from './payment-assistant.mjs';
 import { formatCents, groupFiles, inspectGroup, matchPayables, summarizeContracts } from './payment-data.mjs';
 
 function localFile(path, content = path) {
   const file = new File([content], path.split('/').at(-1));
   return Object.assign(file, { webkitRelativePath: path });
 }
+
+test('本机配对仅限获准的浏览器，一次有效，有效期两分钟，不开放跨站或预览访问', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'oa-pair-'));
+  const settingsPath = join(dir, 'settings.json');
+  const server = await startPaymentServer({ settingsPath, getContext: () => ({}) });
+  const preview = await startPaymentServer({ settingsPath });
+  t.after(async () => {
+    await Promise.all([server.close(), preview.close()]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const { origin, hash } = new URL(server.url);
+  const other = new URL(preview.url).origin;
+  const key = randomBytes(32).toString('hex');
+  const code = createHash('sha256').update(origin + '/' + key).digest('hex').slice(0, 24);
+  const pair = (from, token = key, target = origin) => fetch(target + '/api/pair', {
+    method: 'POST', headers: { origin: from, 'x-payment-token': token },
+  });
+  const status = token => fetch(origin + '/api/status', { headers: { 'x-payment-token': token } });
+  for (const bad of ['', '../settings.json', key, 'A'.repeat(24)]) await assert.rejects(approveBrowser(bad, settingsPath));
+  assert.equal((await pair(origin)).status, 403);
+  await approveBrowser(code, settingsPath);
+  const past = new Date(Date.now() - 121000);
+  await utimes(join(dir, 'pair-' + code), past, past);
+  assert.equal((await pair(origin)).status, 403);
+  assert.equal((await status(key)).status, 403);
+  await approveBrowser(code, settingsPath);
+  assert.equal((await pair(other, key, other)).status, 403);
+  assert.equal((await pair(other)).status, 403);
+  assert.equal((await pair(origin, code)).status, 403);
+  assert.equal((await pair(origin, randomBytes(32).toString('hex'))).status, 403);
+  assert.equal((await pair(origin)).status, 200);
+  assert.equal((await pair(origin)).status, 403);
+  assert.equal((await status(key)).status, 200);
+  assert.equal((await status(code)).status, 403);
+  assert.equal((await status(hash.slice(1))).status, 200);
+});
 
 test('应付单按文件自然顺序、工作表和表头顺序连接，单据编号不取自文件名', async () => {
   const [group] = groupFiles(['套打_应付单_10.XLS', '套打_应付单_2.xlsx', '套打_采购入库单_1.XLS', '发票.pdf']

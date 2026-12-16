@@ -17,7 +17,7 @@ const fileTable = $('file-table');
 const fileRows = $('file-rows');
 const oaUrl = $('oaUrl');
 const gross = $('gross');
-const token = location.hash.slice(1);
+let token = location.hash.slice(1);
 const fields = ['payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'prepayment', 'title', 'exchangeRate', 'bankName', 'bankAccount'];
 const bankChoice = $('bank-choice');
 const bankHint = $('bank-hint');
@@ -495,5 +495,40 @@ form.addEventListener('submit', async event => {
   }
 });
 
-if (token) void readStatus();
-else setStatus('请通过启动器打开本机助手。', 'error');
+async function connectBrowser() {
+  if (token) {
+    form.hidden = false;
+    return readStatus();
+  }
+  const keyName = 'payment-browser';
+  // A reload of the same paired tab may resume status, never re-run the application.
+  try {
+    token = sessionStorage.getItem(keyName);
+    if (token) {
+      showWorkflow(await api('/api/status'));
+      form.hidden = false;
+      return;
+    }
+  } catch { /* A closed or restarted assistant requires a fresh pairing. */ }
+  $('pairing').hidden = false;
+  const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  token = hex(crypto.getRandomValues(new Uint8Array(32)));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(location.origin + '/' + token));
+  $('pair-code').textContent = hex(new Uint8Array(digest)).slice(0, 24);
+  $('pair').disabled = false;
+  $('pair').addEventListener('click', async () => {
+    $('pair').disabled = true;
+    try {
+      const data = await api('/api/pair', { method: 'POST' });
+      try { sessionStorage.setItem(keyName, token); } catch { /* Private tab without storage. */ }
+      showWorkflow(data);
+      $('pairing').hidden = true;
+      form.hidden = false;
+    } catch (error) {
+      $('pair-message').textContent = error.message;
+      $('pair').disabled = false;
+    }
+  });
+}
+
+void connectBrowser();

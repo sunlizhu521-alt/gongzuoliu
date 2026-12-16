@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
-import { startPaymentServer } from './payment-assistant.mjs';
+import { approveBrowser, startPaymentServer } from './payment-assistant.mjs';
 
 test('folder preview, contract edits, account choices and confirmation stay with the right payee', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'oa-ui-'));
@@ -37,6 +37,20 @@ test('folder preview, contract edits, account choices and confirmation stay with
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(server.url);
+  await page.locator('#folder:enabled').waitFor();
+  const second = await browser.newPage();
+  second.setDefaultTimeout(6000);
+  await second.goto(new URL(server.url).origin);
+  await second.getByRole('button', { name: '连接本机助手' }).click();
+  await second.getByText(/尚未配对/).waitFor();
+  assert.ok(await second.locator('#folder').isHidden());
+  await approveBrowser(await second.locator('#pair-code').innerText(), join(dir, 'settings.json'));
+  await second.getByRole('button', { name: '连接本机助手' }).click();
+  await second.locator('#folder:enabled').waitFor();
+  assert.equal(new URL(second.url()).hash, '');
+  await second.reload();
+  await second.locator('#folder:enabled').waitFor();
+  assert.equal(calls.length, 0);
   const at = id => page.locator('#' + id);
   const wait = (id, value) => page.waitForFunction(([id, expected]) => document.getElementById(id).value === expected, [id, value]);
   const load = async name => {
@@ -104,6 +118,8 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await at('confirmed').check();
   await at('run').click();
   await page.getByText(/已勾选并核对 1 张发票/).waitFor();
+  await second.reload();
+  await second.getByText(/已勾选并核对 1 张发票/).waitFor();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
   assert.equal(calls[0].fields.bankCode, other.bankCode);

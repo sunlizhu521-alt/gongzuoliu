@@ -299,6 +299,39 @@ const fields = {
   currency: '人民币', prepayment: '否', date: '2026-12-06',
 };
 
+for (const foreign of [false, true]) {
+  test(foreign ? 'stops at a portal on a different origin' : 'returns to the catalog once after login lands on the OA portal',
+    { timeout: 20_000 }, async t => {
+      const context = await scenario(t);
+      const home = new URL('/wui/index.html#/main/portal', foreign ? 'https://other.test' : oaUrl);
+      let visits = 0;
+      await context.route(url => url.pathname === '/spa/workflow/static/index.html', route => {
+        if (++visits > 1) return route.fallback();
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<input type="password" name="userpassword"><a href="${home}">登录</a>`,
+        });
+      });
+      await context.route(url => url.pathname === home.pathname, route => route.fulfill({
+        contentType: 'text/html; charset=utf-8', body: '<input placeholder="请输入关键词搜索">',
+      }));
+      const login = context.waitForEvent('page').then(page => page.getByRole('link', { name: '登录' }).click());
+      const running = Promise.all([login, preparePayment(context, { oaUrl, fields, invoices: [], attachments: [] })]);
+      if (foreign) {
+        await assert.rejects(running, /公司 OA 地址发生变化/);
+        assert.equal(visits, 1);
+        assert.equal(context.pages().length, 1);
+        return;
+      }
+      await running;
+      assert.equal(visits, 2);
+      assert.equal(context.pages().length, 2);
+      const form = context.pages().find(page => page.url().includes('static4form/'));
+      assert.equal(await form.locator('#requestname').inputValue(), fields.title);
+      assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+    });
+}
+
 test('fills verified controls, uploads ordinary attachments, and verifies only the uploaded invoices without saving or submitting', async t => {
   const context = await scenario(t, { paid: '42.00' });
   const statuses = [];

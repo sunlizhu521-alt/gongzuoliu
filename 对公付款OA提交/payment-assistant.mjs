@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { previewInvoice, readInvoice } from './invoice.mjs';
@@ -148,6 +148,19 @@ function send(response, code, value) {
   response.end(JSON.stringify(value));
 }
 
+// Only a public fingerprint crosses from the second tab to the local CLI.
+// The tab keeps its own random key. Neither the launch key nor OA cookies are shared.
+function pairingPath(settingsPath, code) {
+  if (!/^[a-f0-9]{24}$/.test(code)) throw new Error('本机配对码应为 24 位小写十六进制字符。');
+  return join(dirname(settingsPath), 'pair-' + code);
+}
+
+export async function approveBrowser(code, settingsPath = configFile) {
+  const path = pairingPath(settingsPath, code);
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, '', { flag: 'wx', mode: 0o600 });
+}
+
 export async function startPaymentServer({
   getContext, settingsPath = configFile, prepare = preparePayment,
   findBank = lookupBank, parseContract = readContract, parsePayables = readPayables,
@@ -163,6 +176,8 @@ export async function startPaymentServer({
     filenames.set(route, [await readFile(new URL(file, import.meta.url)), mime]);
   }
   const token = randomBytes(24).toString('base64url');
+  const started = Date.now();
+  let pairedToken = null;
   const settings = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
   let status = { state: 'idle', message: '', oaUrl: oaOrigin(settings?.oaUrl) };
   let accepting = false;
@@ -180,7 +195,22 @@ export async function startPaymentServer({
       response.writeHead(200, { 'Content-Type': `${asset[1]}; charset=utf-8` });
       return response.end(asset[0]);
     }
-    if (request.headers['x-payment-token'] !== token || (request.headers.origin && request.headers.origin !== origin)) {
+    const key = request.headers['x-payment-token'];
+    if (request.method === 'POST' && request.url === '/api/pair') {
+      if (!getContext || request.headers.origin !== origin || !/^[a-f0-9]{64}$/.test(key ?? '')) {
+        return send(response, 403, { error: '请在本机正式助手中配对。' });
+      }
+      const code = createHash('sha256').update(origin + '/' + key).digest('hex').slice(0, 24);
+      const path = pairingPath(settingsPath, code);
+      const proof = await stat(path).catch(() => null);
+      const used = proof?.isFile() && await unlink(path).then(() => true, () => false);
+      if (!used || proof.mtimeMs < started || Date.now() - proof.mtimeMs > 120000) {
+        return send(response, 403, { error: '尚未配对或配对已过期。请在本机确认配对码后重试。' });
+      }
+      pairedToken = key;
+      return send(response, 200, status);
+    }
+    if ((!key || (key !== token && key !== pairedToken)) || (request.headers.origin && request.headers.origin !== origin)) {
       return send(response, 403, { error: '请从本机助手操作。' });
     }
     if (request.method === 'GET' && request.url === '/api/status') return send(response, 200, status);
@@ -279,6 +309,11 @@ async function openBrowser() {
 }
 
 async function main() {
+  if (process.argv[2] === '--pair') {
+    await approveBrowser(process.argv[3] ?? '');
+    console.log('请在 2 分钟内回到显示该配对码的页面，点击「连接本机助手」。');
+    return;
+  }
   if (process.argv.includes('--preview')) {
     const server = await startPaymentServer();
     console.log(server.url);
@@ -291,6 +326,7 @@ async function main() {
   try {
     const context = await browser.newContext({ viewport: null });
     server = await startPaymentServer({ getContext: () => context });
+    console.log('本机助手地址', new URL(server.url).origin);
     const page = await context.newPage();
     await page.goto(server.url);
     page.once('close', () => { if (!context.pages().length) void browser.close(); });

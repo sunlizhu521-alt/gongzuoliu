@@ -100,7 +100,17 @@
       <h1>对公付款OA提交</h1>
       <p class="hint">选择资料文件夹，核对合同和收款信息。助手填好后停在 OA 页面，等待你复核，不会自动保存或提交。</p>
     </header>
-    <form id="payment-form" autocomplete="off">
+    <section class="panel" id="pairing" aria-label="本机浏览器配对" hidden>
+      <h2>连接已启动的付款助手</h2>
+      <p>直接使用启动器打开的窗口无需配对。若要在此页选资料，请在本机「程序文件」目录用终端确认下方配对码。</p>
+      <p style="margin:12px 0;overflow-wrap:anywhere"><code>node payment-assistant.mjs --pair <span id="pair-code"></span></code></p>
+      <p class="hint">请只为自己打开的页面配对。连接后，登录和填单仍在原来的工作流窗口中进行。</p>
+      <div class="actions">
+        <p class="hint" id="pair-message" role="status"></p>
+        <button type="button" id="pair" disabled>连接本机助手</button>
+      </div>
+    </section>
+    <form id="payment-form" autocomplete="off" hidden>
       <section class="panel" aria-labelledby="source-heading">
         <h2 id="source-heading">付款资料</h2>
         <fieldset id="source" class="grid" disabled>

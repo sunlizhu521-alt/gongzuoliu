@@ -53,11 +53,23 @@ async function openPaymentForm(context, origin) {
   const url = new URL(`${CATALOG_PATH}${CATALOG_HASH}`, origin);
   const catalog = await context.newPage();
   await catalog.bringToFront();
-  await catalog.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {
+  const openCatalog = () => catalog.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {
     throw new Error('无法打开公司 OA，请检查地址和网络连接。');
   });
-  const link = await requireOne(visible(catalog.locator(`a[title="${WORKFLOW}"]`)),
-    '未找到唯一的「对公付款申请流程」。请确认已在公司 OA 登录且有发起权限。', 180000);
+  await openCatalog();
+  const links = visible(catalog.locator(`a[title="${WORKFLOW}"]`));
+  const signedIn = catalog.locator('body').filter({
+    has: visible(catalog.getByPlaceholder('请输入关键词搜索', { exact: true })),
+    hasNot: visible(catalog.locator('input[type="password"]')),
+  });
+  const missing = '未找到唯一的「对公付款申请流程」。请确认已在公司 OA 登录且有发起权限。';
+  await links.or(signedIn).first().waitFor({ timeout: 300_000 }).catch(() => { throw new Error(missing); });
+  // OA can drop the requested route after login and land on its portal instead.
+  const landing = new URL(catalog.url());
+  if (landing.origin !== origin) throw new Error('公司 OA 地址发生变化，请在 OA 检查。');
+  if (['/', '/wui/index.html'].includes(landing.pathname) && !landing.hash.startsWith('#/main/workflow/') &&
+      !await links.count() && await signedIn.isVisible()) await openCatalog();
+  const link = await requireOne(links, missing, 30_000);
   if (new URL(catalog.url()).origin !== origin) throw new Error('公司 OA 地址发生变化，请在 OA 检查。');
   const [page] = await Promise.all([
     catalog.waitForEvent('popup', { timeout: 12000 }),
@@ -526,7 +538,7 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
     filesMayHaveBeenSent = true;
     progress(message);
   };
-  progress('正在打开对公付款申请流程。若出现登录页，请先登录 OA。');
+  progress('正在打开对公付款申请流程。若出现登录页，请在 5 分钟内登录 OA，登录后自动继续。');
   const page = await openPaymentForm(context, url.origin);
   progress('正在填写已核验的 OA 字段。');
   const { filled, manual } = await fillFields(page, url.origin, fields, invoices.length > 0);
