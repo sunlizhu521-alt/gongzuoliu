@@ -16,6 +16,7 @@ struct Box: Encodable {
 }
 
 enum ScanError: Error { case unreadable }
+let contractScan = CommandLine.arguments.contains("--contract")
 
 func observations(_ image: CGImage, languages: [String]) throws -> [VNRecognizedTextObservation] {
     let request = VNRecognizeTextRequest()
@@ -28,11 +29,37 @@ func observations(_ image: CGImage, languages: [String]) throws -> [VNRecognized
 
 func readLabel(_ image: CGImage, _ rect: CGRect) -> [String] {
     let width = CGFloat(image.width), height = CGFloat(image.height)
+    // A tight, fully labelled reading avoids mixing nearby rules into the ID.
+    let line = CGRect(x: rect.minX * width, y: (1 - rect.maxY) * height, width: rect.width * width, height: rect.height * height)
+    if contractScan, let crop = image.cropping(to: line),
+       let text = try? observations(crop, languages: ["zh-Hans", "en-US"]).first?.topCandidates(1).first?.string,
+       text.range(of: "^合同[编編][号码碼][:：]? *ZJMDST[0-9]{14}$", options: .regularExpression) != nil {
+        return [text]
+    }
     let area = CGRect(x: max(0, (rect.minX - 0.02) * width), y: (1 - rect.maxY - 0.008) * height,
                       width: (1.0 - rect.minX) * width, height: (rect.height + 0.016) * height)
     guard let cropped = image.cropping(to: area) else { return [] }
     return [["en-US"], ["zh-Hans", "en-US"]].flatMap { languages in
         ((try? observations(cropped, languages: languages)) ?? []).compactMap { $0.topCandidates(1).first?.string }
+    }
+}
+
+// Keep the original page for the primary read. Local contrast passes are
+// restricted to small text regions and never supply financial amounts.
+func reread(_ image: CGImage, _ rect: CGRect, levels: [UInt8], tight: Bool = false) -> [String] {
+    let w = CGFloat(image.width), h = CGFloat(image.height)
+    let line = CGRect(x: rect.minX * w, y: (1 - rect.maxY) * h, width: rect.width * w, height: rect.height * h)
+    let pad = line.height / (tight ? 8 : 4)
+    guard let crop = image.cropping(to: line.insetBy(dx: -pad, dy: -pad)),
+          let ctx = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
+              bytesPerRow: crop.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+          let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return [] }
+    return levels.compactMap { threshold in
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+        for i in 0..<(crop.width * crop.height) { pixels[i] = pixels[i] > threshold ? 255 : 0 }
+        guard let part = ctx.makeImage(), let lines = try? observations(part, languages: ["zh-Hans", "en-US"]),
+              lines.count == 1 else { return nil }
+        return lines.first?.topCandidates(1).first?.string
     }
 }
 
@@ -56,13 +83,33 @@ func signature(_ image: CGImage) -> [Box] {
 }
 
 func recognize(_ image: CGImage) throws -> [Box] {
-    var boxes: [Box] = try observations(image, languages: ["zh-Hans", "en-US"]).compactMap { observation in
+    let lines = try observations(image, languages: ["zh-Hans", "en-US"])
+    let name = contractScan ? lines.first {
+        $0.topCandidates(1).first?.string.range(of: "^(.料名称|产品名称|商品名称|品名)$", options: .regularExpression) != nil
+    }?.boundingBox : nil
+    let bottom = lines.filter { ($0.topCandidates(1).first?.string.contains("合计") ?? false) &&
+        $0.boundingBox.midY < (name?.midY ?? 0) }.map { $0.boundingBox.midY }.max() ?? 0
+    var remaining = 40
+    var boxes: [Box] = lines.compactMap { observation in
         guard let candidate = observation.topCandidates(1).first else { return nil }
         let rect = observation.boundingBox
-        let recheck = rect.midY > 0.6 && candidate.string.range(of: "合同编|ZJ", options: .regularExpression) != nil
+        let text = candidate.string
+        var alternatives: [String]?
+        if contractScan && rect.midY > 0.6 && text.range(of: "合同[编編]|合[编編][号码碼]|ZJ|Z[I1]MDST", options: .regularExpression) != nil {
+            alternatives = readLabel(image, rect)
+        } else if contractScan && text.range(of: "^付.方式$|^[合含].单价$|^.料.[码碼]$", options: .regularExpression) != nil {
+            alternatives = reread(image, rect, levels: [105, 165])
+        } else if contractScan, let column = name, remaining > 0, rect.midY < column.minY, rect.midY > bottom,
+                  abs(rect.midX - column.midX) < 0.09, candidate.confidence < 0.8, text.count >= 2 {
+            remaining -= 1
+            // Faint Chinese fragments in wrapped names need a smaller margin
+            // to exclude the baseline immediately above or below them.
+            let faint = candidate.confidence < 0.5 && text.range(of: "^[一-龥]+$", options: .regularExpression) != nil
+            alternatives = reread(image, rect, levels: faint ? [135, 150, 165, 180, 195] : [60, 75, 90, 105, 135], tight: faint)
+        }
         return Box(text: candidate.string, x: rect.midX, y: 1 - rect.midY,
                    h: rect.height, confidence: candidate.confidence,
-                   alternatives: recheck ? readLabel(image, rect) : nil, w: rect.width)
+                   alternatives: alternatives, w: rect.width)
     }
     if boxes.contains(where: { $0.y > 0.6 && ($0.text.contains("盖章") || $0.text.contains("日期")) }) {
         let lines = signature(image)
@@ -134,7 +181,7 @@ func scan(_ data: Data) throws -> [[Box]] {
     let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: 2800,
+        kCGImageSourceThumbnailMaxPixelSize: contractScan ? 3200 : 2800,
     ]
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {

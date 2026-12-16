@@ -281,7 +281,9 @@ function contractInfo(draft, { contract: { number, month, totalCents, rows, term
   const list = element('ul');
   for (const row of rows) {
     const value = Number.isSafeInteger(row.amountCents) ? formatCents(row.amountCents) + ' 元' : '金额待核对';
-    list.append(element('li', `${row.code || '无编码'}　${row.quantity ?? '?'}${row.unit || ''}　${value}`));
+    const price = row.price ? `${row.taxIncluded ? '含税' : ''}单价 ${row.price} 元` : '单价待核对';
+    list.append(element('li', [row.code || '无编码', row.name || '品名待核对',
+      `${row.quantity || '?'}${row.unit || ''}`, price, value].join('　')));
   }
   details.append(list);
   return details;

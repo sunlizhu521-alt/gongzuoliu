@@ -48,6 +48,70 @@ test('扫描件复读编号，兼容上下分开的表头、空编码与人民�
   assert.equal(contractLineNotes([result]), '');
 });
 
+test('扫描合同按编号局部复读和表头定位，保留条款实际天数、税别及上下件名称', () => {
+  const scan = (text, x, y, alternatives = []) => box(text, x, y, { confidence: 0.5, alternatives });
+  const result = parseContractPages([[
+    scan('釆购合同', 0.5, 0.08),
+    scan('合编号：' + number.replace('ZJ', 'ZI'), 0.8, 0.1, ['合同编号：' + number]),
+    scan('竹料坡码', 0.15, 0.2, ['物料编码']), ...header.slice(1, 4),
+    scan('合积单价', 0.65, 0.2, ['含税单价']), header[5],
+    ...row(0.3, '001', '个', '2', '1.40', '2.80'),
+    scan('B47样品手控黑外売下', 0.3, 0.3,
+      ['E47样品手控器外充下', 'E47样品手控外売下', 'B47样品手控外売下', 'E47样品手控外光下']),
+    ...row(0.4, '002', '个', '3', '1.10', '3.30'),
+    scan('B47样品手控界外売上', 0.3, 0.4,
+      ['E47样品手控器外売上', 'E47样品手控外充上', 'E47样品手拉外光上']),
+    ...total('6.10'), scan('付數方式', 0.14, 0.6, ['付款方式']),
+    scan('交货、收到发票后 90个工作日内，甲方一次任向乙方付畝。', 0.6, 0.6),
+  ]]);
+  assert.equal(result.isContract, true);
+  assert.equal(result.number, number);
+  assert.equal(result.month, '2024-02');
+  assert.equal(result.term.days, 90);
+  assert.equal(result.term.workdays, true);
+  assert.match(result.term.source, /交货、收到发票后90个工作日内.*甲方一次性向乙方付款/);
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.rows.map(r => r.name), ['E47样品手控器外壳下', 'E47样品手控器外壳上']);
+  assert.match(contractLineNotes([result]), /002（E47样品手控器外壳上） 3个，含税单价1.10元\/个，金额3.30元/);
+});
+
+test('复读不凭文件名补号，不忽略编号冲突，不修订型号数字、可靠品名和不含税单价', () => {
+  const numberFrom = alternatives => parseContractPages([[
+    box('合编号：' + number, 0.7, 0.1, { confidence: 0.5, alternatives }),
+  ]]).number;
+  assert.equal(numberFrom([]), '');
+  assert.equal(numberFrom(['合同编号：' + number]), number);
+  assert.equal(numberFrom(['合同编号：ZJMDST09202403011234']), '');
+  const nameFrom = (confidence, alternatives) => {
+    const result = parseContractPages([[
+      ...header.slice(0, 4), box('不含税单价', 0.65, 0.2, { confidence: 0.5, alternatives: ['含税单价'] }), header[5],
+      ...row(0.3, '002', '个', '1', '1', '1'), ...total('1'),
+      box('B47样品外壳', 0.3, 0.3, { confidence, alternatives }),
+    ]]);
+    assert.equal(result.rows[0].taxIncluded, false);
+    return result.rows[0].name;
+  };
+  const repeat = text => Array(4).fill(text);
+  assert.equal(nameFrom(0.5, repeat('E48样品外壳')), 'B47样品外壳');
+  assert.equal(nameFrom(0.5, repeat('E47其他物料')), 'B47样品外壳');
+  assert.equal(nameFrom(0.5, ['E47样品外壳', 'E47样品外壳', 'B47样品外壳']), 'B47样品外壳');
+  assert.equal(nameFrom(1, repeat('E47样品外壳')), 'B47样品外壳');
+  assert.equal(nameFrom(0.3, []), '');
+  assert.equal(nameFrom(0.3, repeat('B47样品外壳')), 'B47样品外壳');
+});
+
+test('换行品名仅复原多次确认的相近中文片段，不跨行、不替换上下件或型号', () => {
+  const faint = (text, y, read) => box(text, 0.3, y, { confidence: 0.3, alternatives: [read, read, read, '模糊'] });
+  const result = parseContractPages([[
+    ...header, ...row(0.25, 'A', '件', '1', '1', '1'), box('前一行', 0.3, 0.26),
+    ...row(0.29, 'B', '件', '1', '1', '1'), faint('手控番自色', 0.276, '手控器白色'),
+    box('Series One', 0.3, 0.29), faint('挂繩', 0.305, '挂绳'),
+    ...row(0.33, 'C', '件', '1', '1', '1'), faint('外壳上', 0.33, '外壳下'),
+    faint('A32', 0.34, 'A33'), faint('控制器', 0.35, '连接线'),
+  ]]);
+  assert.deepEqual(result.rows.map(r => r.name), ['前一行', '手控器白色Series One挂绳', '']);
+});
+
 test('预付款比例只取明确的百分比，空值、冲突和其他条款不推断', () => {
   const read = (...cells) => parseContractPages([cells]).prepayment;
   const label = box('预付款比例', 0.45, 0.3);

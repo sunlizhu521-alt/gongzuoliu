@@ -26,7 +26,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
     parseContract: async () => ({
       isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [], prepayment: '否',
       term: { days: 30, workdays: true, source: '收到发票后30个工作日内付款' },
-      rows: [{ code: '001', unit: '个', quantity: '7', amountCents: 2100 }],
+      rows: [{ code: '001', name: '样例配件', unit: '个', quantity: '7', amountCents: 2100, price: '3.00', taxIncluded: true }],
     }),
   });
   t.after(() => server.close());
@@ -74,13 +74,15 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await wait('date', '2027-01-21');
   assert.match(await at('date-hint').innerText(), /2026-12-09 \+ 30 个工作日 = 2027-01-21/);
   assert.equal(await at('exchangeRate').inputValue(), '1');
-  assert.equal(await at('notes').inputValue(), '12月合同，共1个物料编码，总数量7个，总金额21.00元。');
+  const detail = '\n001（样例配件） 7个，含税单价3.00元/个，金额21.00元。';
+  assert.equal(await at('notes').inputValue(), '12月合同，共1个物料编码，总数量7个，总金额21.00元。' + detail);
   await page.locator('details summary').click();
+  assert.match(await page.locator('details li').innerText(), /001\s+样例配件\s+7个\s+含税单价 3.00 元\s+21.00 元/);
   await page.getByLabel('合同.pdf 合同编号').fill('SAMPLE-NEW');
   await page.getByLabel('合同.pdf 签署月份').fill('2026-10');
   await page.getByRole('button', { name: '更新编号和月份' }).click();
   await wait('order', 'SAMPLE-NEW');
-  assert.equal(await at('notes').inputValue(), '10月合同，共1个物料编码，总数量7个，总金额21.00元。');
+  assert.equal(await at('notes').inputValue(), '10月合同，共1个物料编码，总数量7个，总金额21.00元。' + detail);
   await at('notes').fill('人工复核的说明');
   const include = page.getByRole('checkbox', { name: '纳入 合同.pdf' });
   await include.uncheck();

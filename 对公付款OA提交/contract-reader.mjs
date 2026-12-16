@@ -43,10 +43,11 @@ async function textPages(bytes) {
   }
 }
 
-export async function scan(bytes) {
+export async function scan(bytes, { contract = false } = {}) {
   if (process.platform !== 'darwin') throw new Error('扫描件需在 Mac 上使用本机文字识别。');
   const output = await new Promise((resolve, reject) => {
     const args = ['-module-cache-path', join(tmpdir(), 'oa-contract-swift-modules'), ocrSource];
+    if (contract) args.push('--contract');
     const child = execFile('/usr/bin/swift', args, { timeout: 120_000, maxBuffer: 12 * 1024 * 1024 },
       (error, result) => error ? reject(new Error('本机识别失败，请核实文件清晰度和 Swift 环境。')) : resolve(result));
     // The process may have exited before it could consume all input.
@@ -101,7 +102,10 @@ function readTotals(boxes) {
 
 function readNumbers(boxes) {
   const numbers = [];
-  for (const label of boxes.filter(b => numberLabel.test(b.text))) {
+  for (const label of boxes) {
+    const recovered = label.confidence != null && /^合[编編][号码碼]/u.test(label.text)
+      && label.alternatives?.some(text => numberLabel.test(clean(text)));
+    if (!numberLabel.test(label.text) && !recovered) continue;
     const next = boxes.filter(b => b.x > label.x && sameLine(b, label)).sort((a, b) => a.x - b.x)[0];
     const raw = label.text.split(numberLabel).at(-1) || next?.text || '';
     // Keep the exact number from the page. Only accept a complete recognized
@@ -142,6 +146,10 @@ function paymentTerm(pages) {
     const rows = lines.map(line => line.sort((a, b) => a.x - b.x).map(b => b.text).join(''));
     for (let i = 0; i < rows.length; i++) {
       let text = rows[i];
+      if (lines[i].some(b => b.confidence != null) && /收到发票后\d+个?工作日内/u.test(text)) {
+        text = text.replace(/^付[數数]方式(?=.*甲方.*乙方付)/u, '付款方式')
+          .replace(/甲方一次任向乙方付[款畝]/u, '甲方一次性向乙方付款');
+      }
       if (!/付款方式|付款条件|结算方式|支付方式|账期|票到|收票|发票|开票|收到发景/.test(text)) continue;
       if (/(?:方式|条件|账期|发[票景]|票到|收票|开票)(?:之日起|日起|后)?[:，,]?$/.test(text) &&
           /^(?:\d|双方|收到|验收|开票|票到|收票|发票)/.test(rows[i + 1] || '')) text += rows[i + 1];
@@ -187,14 +195,51 @@ function tableHeader(boxes, quantity) {
   const unit = at(/^单?位$/u);
   const priceLabel = nearby.find(b => /单价/u.test(b.text));
   const price = priceLabel?.x;
-  const taxIncluded = /^含税/u.test(priceLabel?.text || '');
+  const taxIncluded = /^含税/u.test(priceLabel?.text || '') ||
+    (!!priceLabel?.alternatives && /^[含合][积税]单价$/u.test(priceLabel.text) &&
+      priceLabel.alternatives.some(text => clean(text) === '含税单价'));
   const amount = at(/总金|^金额/u);
-  const code = at(/^(?:(?:物料|产品).|[编編])[码號号碼]$/u);
+  const code = at(/^(?:(?:物料|产品).|[编編])[码號号碼]$/u) ??
+    nearby.find(b => b.confidence != null && /^.料.[码碼]$/u.test(b.text) &&
+      b.alternatives?.some(text => clean(text) === '物料编码'))?.x;
   if (!(unit < quantity.x && quantity.x < amount && code < unit)) return null;
   const name = at(/^(?:.料名称|产品名称|商品名称|品名)$/u);
   const right = at(/^(?:规格|型号|SKU)/iu) || unit;
   const nameGap = Math.min(name - code, right - name);
   return { code, unit, quantity: quantity.x, price, amount, taxIncluded, name, nameGap };
+}
+
+// The name cell is the only place where a model prefix can be corrected.
+// Keep the printed digits and require a majority of the local contrast reads.
+function materialName(box) {
+  const original = box.original || box.text;
+  if (box.confidence == null) return original;
+  const readings = (box.alternatives || []).map(clean);
+  if (box.confidence < 0.5 && readings.filter(s => s === box.text).length < 2) {
+    // Recover only a closely matching Chinese line. Keep ambiguous model
+    // numbers and orientation suffixes out of the payment description.
+    const winner = readings.find(s => readings.filter(v => v === s).length > Math.max(2, readings.length / 2));
+    if (!winner || winner.length !== box.text.length || !/^[一-龥]+$/u.test(winner + box.text)) return '';
+    const changes = [...winner].filter((c, i) => c !== box.text[i]);
+    if (changes.length > Math.min(2, winner.length / 2) ||
+        winner.replace(/[^上下左右]/gu, '') !== box.text.replace(/[^上下左右]/gu, '')) return '';
+    return winner;
+  }
+  let text = original;
+  const model = /^([A-Z]+)(\d+)(\p{Script=Han}{2})/u;
+  const prefix = model.exec(text);
+  if (prefix && box.confidence < 0.8) {
+    const votes = readings.map(s => model.exec(s)).filter(m => m && m[2] === prefix[2] &&
+      m[3] === prefix[3] && m[1].length === prefix[1].length);
+    const winner = votes.find(m => votes.filter(v => v[1] === m[1]).length > Math.max(2, readings.length / 2));
+    if (winner) text = winner[1] + text.slice(prefix[1].length);
+  }
+  // Vision can confuse 壳 with 売 and split off the final character of 手控器.
+  text = text.replace(/外売/gu, '外壳');
+  if (readings.some(s => s.includes('手控器外'))) {
+    text = text.replace(/手控[黑界噐]?外壳/gu, '手控器外壳');
+  }
+  return text;
 }
 
 // Anchor rows on the quantity column. Names, models and notes often wrap
@@ -237,8 +282,8 @@ function readTable(pages, warnings) {
       const top = i ? (anchors[i - 1].box.y + box.y) / 2 : 0;
       const bottom = i + 1 < anchors.length ? (anchors[i + 1].box.y + box.y) / 2 : 1;
       row.name = boxes.filter(b => b.y > top && b.y < bottom && Math.abs(b.x - col.name) < col.nameGap * 0.4 &&
-        Math.abs(b.y - box.y) <= 2 * Math.max(b.h, box.h) && (b.confidence ?? 1) >= 0.5 &&
-        !/名称$|^品名$|^\/$/u.test(b.text)).map(b => b.original || b.text).join('');
+        Math.abs(b.y - box.y) <= 2 * Math.max(b.h, box.h) &&
+        !/名称$|^品名$|^\/$/u.test(b.text)).map(materialName).join('');
     }
   }
   return rows;
@@ -246,7 +291,9 @@ function readTable(pages, warnings) {
 
 // Scans and searchable PDFs can merge adjacent headers into the same text box.
 function splitHeaders(box) {
-  const text = clean(box.text);
+  let text = clean(box.text);
+  if (box.confidence != null && /^付[数數敷]方式$/u.test(text) &&
+      box.alternatives?.some(value => clean(value) === '付款方式')) text = '付款方式';
   const parts = text.split(/(?<=单价)(?=(?:含税运?)?总金)|(?<=单位)(?=数量)/u);
   if (parts.length !== 2 || !box.w) return [{ ...box, text, original: box.text.trim().replace(/\s+/gu, ' ') }];
   return parts.map((part, i) => ({ ...box, text: part, x: box.x + (i ? 1 : -1) * box.w / 4 }));
@@ -256,7 +303,7 @@ export function parseContractPages(pages) {
   const normalized = pages.map(page => page.flatMap(splitHeaders).sort((a, b) => a.y - b.y));
   const warnings = [];
   const boxes = normalized.flat();
-  const isContract = boxes.some(b => /^(?:采购|购销|销售)合同$/u.test(b.text) || numberLabel.test(b.text));
+  const isContract = boxes.some(b => /^(?:[采釆]购|购销|销售)合同$/u.test(b.text) || numberLabel.test(b.text));
   const numbers = unique(normalized.flatMap(readNumbers));
   const number = numbers.length === 1 ? numbers[0] : '';
   const months = unique(normalized.flatMap(readMonths));
@@ -286,7 +333,7 @@ export async function readContract(bytes, filename) {
     }
   }
   try {
-    const scanned = await scan(bytes);
+    const scanned = await scan(bytes, { contract: true });
     return parseContractPages(scanned.map((page, i) => {
       const original = pages[i];
       if (!original?.length) return page;
