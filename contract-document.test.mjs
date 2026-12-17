@@ -5,6 +5,7 @@ import { readPurchaseContract } from './contract-document.mjs';
 
 const stockOa = 'MDST-WCBH20261231001';
 const anotherStockOa = 'MDST-WCBH20261231002';
+const partsStockOa = 'MDST-DZZPPJ20991231007';
 const field = '关联采购备货流程';
 
 function wordContract(paragraphs, rows = []) {
@@ -46,11 +47,36 @@ test('从 Excel 备货列读取单号，忽略其他列的编号和物料编码'
   assert.equal(readPurchaseContract('示例合同.xlsx', doc).fields[field], stockOa);
 });
 
+test('从 Excel 物料明细的备注列识别备货 OA 并合并重复编号', () => {
+  const doc = excelContract([
+    ['采购合同'],
+    ['序号', '物料编码', '物料名称', '单位', '数量', '合同编号', '备注'],
+    ['1', '1003010038', '例品甲', '件', '2', anotherStockOa, partsStockOa],
+    ['2', '1003010039', '例品乙', '件', '3', anotherStockOa, ''],
+    ['3', '1003010040', '例品丙', '件', '5', anotherStockOa, '按（' + partsStockOa.toLowerCase() + '）执行'],
+    ['4', '1003010041', '例品丁', '件', '1', '', '料号 X' + anotherStockOa + '；长编号 ' + stockOa + '0'],
+    ['合计', '', '', '', '11', '', stockOa],
+  ]);
+  const { fields, notices } = readPurchaseContract('示例合同.xlsx', doc);
+  assert.equal(fields[field], partsStockOa);
+  assert.ok(notices.every(notice => !notice.includes('多个备货 OA')));
+});
+
+test('Excel 备注列包含不同备货 OA 编号时提示手动填写', () => {
+  const doc = excelContract([
+    ['序号', '物料名称', '数量', '备注'],
+    ['1', '例品甲', '1', partsStockOa],
+    ['2', '例品乙', '1', '另参照' + anotherStockOa],
+  ]);
+  const { fields, notices } = readPurchaseContract('示例合同.xlsx', doc);
+  assert.equal(fields[field], undefined);
+  assert.ok(notices.some(notice => notice.includes('手动填写「关联采购备货流程」')));
+});
+
 test('识别带明确备货标签的 DZZPPJ 流程编号', () => {
-  const number = 'MDST-DZZPPJ20991231007';
-  const labeled = wordContract(['备货 OA 编号：' + number]);
-  const contractNumber = wordContract(['合同编号：' + number]);
-  assert.equal(readPurchaseContract('示例合同.docx', labeled).fields[field], number);
+  const labeled = wordContract(['备货 OA 编号：' + partsStockOa]);
+  const contractNumber = wordContract(['合同编号：' + partsStockOa]);
+  assert.equal(readPurchaseContract('示例合同.docx', labeled).fields[field], partsStockOa);
   assert.equal(readPurchaseContract('示例合同.docx', contractNumber).fields[field], undefined);
 });
 

@@ -174,6 +174,7 @@ const STOCK_OA_CELL = new RegExp('^(?:流程编号\\s*:\\s*)?[("「]?\\s*(' + ST
 const STOCK_OA_INLINE = new RegExp('(?:^|[\\s,;。(])(?:(?:本合同)?(?:对应|依据|根据|参照|参见|按)\\s*)?' +
   STOCK_OA_LABEL + '\\s*(?:\\(\\s*(?:流程编号|编号|单号)\\s*)?(?:[:=]|为|是)?\\s*[("「]?\\s*(' + STOCK_OA_LIST + ')', 'giu');
 const STOCK_OA_HEADER = new RegExp('^' + STOCK_OA_LABEL + ':?$', 'iu');
+const STOCK_OA_IN_REMARK = new RegExp('(?<![A-Z0-9_-])' + STOCK_OA_NUMBER, 'giu');
 
 function valuesFor(rows, label, accepts = value => Boolean(value)) {
   const values = [];
@@ -191,7 +192,7 @@ function valuesFor(rows, label, accepts = value => Boolean(value)) {
   return [...new Set(values)];
 }
 
-function stockOaReferences(rows) {
+function stockOaReferences(rows, remarks) {
   const candidates = new Set();
   function collect(list) {
     for (const number of list.split(/[,、;/]/u)) candidates.add(number.trim().toUpperCase());
@@ -217,6 +218,9 @@ function stockOaReferences(rows) {
       }
     });
   });
+  for (const remark of remarks) {
+    for (const match of remark.normalize('NFKC').matchAll(STOCK_OA_IN_REMARK)) collect(match[0]);
+  }
   return [...candidates];
 }
 
@@ -227,23 +231,26 @@ function amountFrom(value) {
   return `${whole}.${(match[2] || '').padEnd(2, '0')}`;
 }
 
-function materialLines(rows) {
+function materialTable(rows) {
   const header = rows.findIndex(row => row.some(cell => cell && /^(?:物料|产品|货物)名称$/.test(labelKey(cell))));
-  if (header < 0) return [];
+  const items = [];
+  const remarks = [];
+  if (header < 0) return { items, remarks };
   const column = pattern => rows[header].findIndex(value => value && pattern.test(labelKey(value)));
   const serial = column(/^序号$/);
   const code = column(/^(?:物料|产品)(?:编码|编号)$/);
   const name = column(/^(?:物料|产品|货物)名称$/);
   const quantity = column(/^(?:采购)?数量$/);
   const unit = column(/^单位$/);
-  const items = [];
+  const remark = column(/^备注[:：]?$/);
   for (const row of rows.slice(header + 1)) {
     if (!row[name] || (serial >= 0 && !/^\d+$/.test(row[serial] || ''))) break;
     if (quantity >= 0 && !/^\d+(?:\.\d+)?$/.test(row[quantity] || '')) break;
     const count = row[quantity] ? `${row[quantity]}${row[unit] || ''}` : '';
     items.push([row[code], row[name], count].filter(Boolean).join(' '));
+    if (row[remark]) remarks.push(row[remark]);
   }
-  return items;
+  return { items, remarks };
 }
 
 function deliveryDate(rows) {
@@ -287,10 +294,11 @@ function advanceOption(rows, payment) {
   return FULL_ADVANCE;
 }
 
-function extractFields(rows) {
+function extractFields(rows, { includeMaterialRemarks = false } = {}) {
   const fields = {};
   const notices = [];
-  const stockOrders = stockOaReferences(rows);
+  const { items, remarks } = materialTable(rows);
+  const stockOrders = stockOaReferences(rows, includeMaterialRemarks ? remarks : []);
   if (stockOrders.length === 1) fields.关联采购备货流程 = stockOrders[0];
   if (stockOrders.length > 1) notices.push('合同中识别到多个备货 OA 编号，请核对后手动填写「关联采购备货流程」。');
   const company = value => value.length <= 120 && /[\p{Script=Han}A-Za-z]/u.test(value) &&
@@ -317,7 +325,6 @@ function extractFields(rows) {
   }
   if (!fields.币种) notices.push('请核对合同币种。');
 
-  const items = materialLines(rows);
   const purchaseTitle = rows.some(row => row.some(cell => cell && /^(?:产品|物料|货物)?采购合同$/.test(labelKey(cell))));
   if (purchaseTitle && items.length && fields.合计金额) {
     fields.合同类型 = '普通合同';
@@ -381,7 +388,7 @@ export function readPurchaseContract(fileName, bytes) {
     if (sheets.length > 1 && contracts.length !== 1) {
       return { fields: {}, notices: ['有多张工作表，无法唯一识别合同。请手工核对并填写。'] };
     }
-    return extractFields(contracts[0] || sheets[0]);
+    return extractFields(contracts[0] || sheets[0], { includeMaterialRemarks: true });
   }
   throw new Error('请选择 .docx 或 .xlsx 合同。');
 }
