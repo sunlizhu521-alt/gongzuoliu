@@ -11,6 +11,11 @@ export const REQUIRED_FIELDS = ['我司合同签订主体', '币种', '印章名
 const INPUT_KEYS = new Set(['oaUrl', 'fields', 'attachments']);
 const MAX_ATTACHMENT_BYTES = 800 * 1024 * 1024;
 
+export function stockOaNumber(value) {
+  const number = typeof value === 'string' ? value.normalize('NFKC').trim().toUpperCase() : '';
+  return /^(?=.*\d)[A-Z0-9_-]{1,100}$/u.test(number) ? number : '';
+}
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

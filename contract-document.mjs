@@ -167,6 +167,13 @@ const labelKey = value => value.normalize('NFKC').replace(/\s/g, '');
 const BUYER = /^(?:采购方\(甲方\)|买方\(甲方\)|甲方|采购方|买方)$/;
 const SELLER = /^(?:供应方\(乙方\)|供货方\(乙方\)|卖方\(乙方\)|乙方|供应方|供货方|卖方)$/;
 const TOTAL = /^(?:(?:含税运?)?合计|合同(?:合计|总金额|总价)|价税合计)(?:\((?:人民币|元|小写)\))*$/;
+const STOCK_OA_LABEL = /(?:(?:关联\s*(?:的\s*)?)?(?:OA\s*)?(?:采购\s*)?备货(?:\s*OA)?(?:\s*(?:需求\s*)?流程)?(?:\s*(?:编号|单号|号))?|OA\s*(?:流程\s*)?(?:编号|单号|号))/.source;
+const STOCK_OA_NUMBER = /MDST-(?:WCBH|DZZPPJ)\d{11}(?![A-Z0-9_-]|\.\d)/.source;
+const STOCK_OA_LIST = STOCK_OA_NUMBER + '(?:\\s*[,、;/]\\s*' + STOCK_OA_NUMBER + ')*';
+const STOCK_OA_CELL = new RegExp('^(?:流程编号\\s*:\\s*)?[("「]?\\s*(' + STOCK_OA_LIST + ')\\s*[)"」]?$', 'iu');
+const STOCK_OA_INLINE = new RegExp('(?:^|[\\s,;。(])(?:(?:本合同)?(?:对应|依据|根据|参照|参见|按)\\s*)?' +
+  STOCK_OA_LABEL + '\\s*(?:\\(\\s*(?:流程编号|编号|单号)\\s*)?(?:[:=]|为|是)?\\s*[("「]?\\s*(' + STOCK_OA_LIST + ')', 'giu');
+const STOCK_OA_HEADER = new RegExp('^' + STOCK_OA_LABEL + ':?$', 'iu');
 
 function valuesFor(rows, label, accepts = value => Boolean(value)) {
   const values = [];
@@ -182,6 +189,35 @@ function valuesFor(rows, label, accepts = value => Boolean(value)) {
     });
   }
   return [...new Set(values)];
+}
+
+function stockOaReferences(rows) {
+  const candidates = new Set();
+  function collect(list) {
+    for (const number of list.split(/[,、;/]/u)) candidates.add(number.trim().toUpperCase());
+  }
+  function cellList(value) {
+    return value?.trim().normalize('NFKC').match(STOCK_OA_CELL)?.[1];
+  }
+  rows.forEach((row, index) => {
+    row.forEach((cell, column) => {
+      if (!cell) return;
+      const source = cell.trim().normalize('NFKC');
+      for (const match of source.matchAll(STOCK_OA_INLINE)) collect(match[1]);
+      if (!STOCK_OA_HEADER.test(source)) return;
+
+      const adjacent = cellList(row.slice(column + 1).find(Boolean));
+      if (adjacent) collect(adjacent);
+      else {
+        for (let next = index + 1; next < rows.length; next++) {
+          const underLabel = cellList(rows[next][column]);
+          if (!underLabel) break;
+          collect(underLabel);
+        }
+      }
+    });
+  });
+  return [...candidates];
 }
 
 function amountFrom(value) {
@@ -254,6 +290,9 @@ function advanceOption(rows, payment) {
 function extractFields(rows) {
   const fields = {};
   const notices = [];
+  const stockOrders = stockOaReferences(rows);
+  if (stockOrders.length === 1) fields.关联采购备货流程 = stockOrders[0];
+  if (stockOrders.length > 1) notices.push('合同中识别到多个备货 OA 编号，请核对后手动填写「关联采购备货流程」。');
   const company = value => value.length <= 120 && /[\p{Script=Han}A-Za-z]/u.test(value) &&
     !/^(?:供应方|采购方|甲方|乙方|买方|卖方|地址|联系人)(?:[（(：:]|$)/.test(value);
   for (const [name, pattern] of [['我司合同签订主体', BUYER], ['客户/供应商', SELLER]]) {

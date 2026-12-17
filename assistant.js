@@ -7,6 +7,9 @@ const oaUrl = document.querySelector('#oa-url');
 const fileInput = document.querySelector('#contract-file');
 const company = document.querySelector('#company');
 const stamp = document.querySelector('#stamp');
+const stockOaStatus = document.querySelector('#stock-oa-status');
+const stockOaNumber = document.querySelector('#stock-oa-number');
+const stockOaNumberField = document.querySelector('#stock-oa-number-field');
 const payment = document.querySelector('#payment');
 const terms = document.querySelector('#terms');
 const termsField = document.querySelector('#terms-field');
@@ -100,6 +103,13 @@ function syncTerms() {
   if (!show) terms.value = '';
 }
 
+function syncStockOa() {
+  const hasStockOa = stockOaStatus.value === 'yes';
+  stockOaNumberField.hidden = !hasStockOa;
+  stockOaNumber.disabled = !hasStockOa;
+  stockOaNumber.required = hasStockOa;
+}
+
 function updateStamp() {
   if (stamp.value && stamp.value !== suggestedStamp) return;
   const value = company.value.trim();
@@ -130,6 +140,8 @@ function fillImported(data) {
   suggestedStamp = '';
   updateStamp();
   syncTerms();
+  stockOaStatus.value = stockOaNumber.value.trim() ? 'yes' : '';
+  syncStockOa();
   showImport('文件已读取，请核对识别结果和带星号的字段。', notices);
 }
 
@@ -180,7 +192,7 @@ form.addEventListener('submit', event => {
   const entries = fields.filter(field => !field.disabled && field.value.trim()).map(field => [field.name, field.value.trim()]);
   void sendAction('/api/run', {
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ oaUrl: oaUrl.value.trim(), fields: Object.fromEntries(entries) }),
+    body: JSON.stringify({ oaUrl: oaUrl.value.trim(), stockOa: stockOaStatus.value, fields: Object.fromEntries(entries) }),
   });
 });
 
@@ -193,7 +205,9 @@ nextContract.addEventListener('click', () => {
   fileInput.click();
 });
 company.addEventListener('input', updateStamp);
+stockOaStatus.addEventListener('change', syncStockOa);
 payment.addEventListener('change', syncTerms);
 syncTerms();
+syncStockOa();
 if (token) void readState();
 else showMessage('请从工作流启动入口打开这个页面。', 'error');

@@ -11,6 +11,10 @@ import { serveAssistant } from './contract-assistant.mjs';
 
 const oaUrl = 'http://oa.test/wui/index.html';
 const contractTitle = '创建 - 合同评审流程';
+const stockOaNumber = 'MDST-WCBH20991231999';
+const stockOaTitle = '备货需求流程-测试库存';
+const stockWorkflow = { number: stockOaNumber, title: stockOaTitle, id: '970000001' };
+const stockDetailPath = '/spa/workflow/static4form/index.html';
 const scenarioFields = {
   标题: '合同评审流程-测试合同',
   我司合同签订主体: '测试签约主体',
@@ -52,7 +56,15 @@ function selectOptions(id, options) {
   </ul>`;
 }
 
-function fixture({ title, supplier, currencies, details = '人工补录的说明', requestId = 12345 }) {
+function stockDetail(url, stockResults) {
+  if (url.pathname !== stockDetailPath || !url.searchParams.has('requestid')) return null;
+  const record = stockResults.find(item => (item.popupId ?? item.id) === url.searchParams.get('requestid'));
+  return record
+    ? `<title>备货需求流程</title><table><tbody><tr><td>流程编号</td><td>${record.number}</td></tr></tbody></table>`
+    : '<title>未找到模拟流程</title>';
+}
+
+function fixture({ title, supplier, currencies, details = '人工补录的说明', requestId = 12345, stockResults = [stockWorkflow] }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><title>${title}</title></head>
@@ -63,6 +75,10 @@ function fixture({ title, supplier, currencies, details = '人工补录的说明
   <form><table><tbody>
     <tr><td>标题</td><td><input id="requestname" value="合同评审流程-测试账户"></td></tr>
     <tr><td>申请人</td><td><a>测试账户</a></td></tr>
+    <tr><td>关联采购备货流程</td><td>
+      <div><ul id="stock-workflow-link"></ul><button id="stock-workflow-open" type="button">搜索</button></div>
+      <input id="stock-workflow-value" type="hidden">
+    </td></tr>
     ${lookupField('company', '我司合同签订主体')}
     <tr><td>客户/供应商</td><td><input id="supplier" value="${supplier}"></td></tr>
     <tr><td>合同类型</td>${selectCell('contract-type')}</tr>
@@ -93,12 +109,33 @@ function fixture({ title, supplier, currencies, details = '人工补录的说明
     <table><tbody></tbody></table>
     <button id="cancel" type="button">取 消</button>
   </div>
+  <div class="ant-modal" id="stock-workflow-picker" role="dialog" hidden>
+    <button id="stock-workflow-advanced" class="wea-workflow-serch-condition" type="button">高级搜索</button>
+    <input id="requestmark" type="hidden">
+    <div id="stock-workflow-filters" hidden>
+      <button type="button">高级搜索</button>
+      <div class="wea-form-item"><label class="wea-form-item-label" title="编号">编号</label><input id="requestmark" type="text"></div>
+      <button id="stock-workflow-search" type="button">搜 索</button>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
+      <section aria-label="流程搜索结果">
+        <ul class="wea-crm-list-wrapper"></ul><span id="stock-workflow-total">共0条</span>
+      </section>
+      <section aria-label="已选择"><h3>已选择</h3><div class="sortable-list"></div></section>
+    </div>
+    <div class="ant-modal-footer">
+      <button id="stock-workflow-confirm" type="button" disabled>确 定(0)</button>
+      <button id="stock-workflow-cancel" type="button">取消</button>
+    </div>
+  </div>
   <script>
     const choices = ${JSON.stringify({ company: ['测试签约主体'], currency: currencies, stamp: ['测试合同章'] })};
     window.saveCount = 0;
     window.submitCount = 0;
+    window.stockWorkflowActions = [];
     document.querySelector('#save').onclick = () => {
       window.saveCount += 1;
+      window.stockWorkflowActions.push('save');
       window.location.hash = '/main/workflow/req?requestid=${requestId}';
     };
     document.querySelector('#submit').onclick = () => window.submitCount += 1;
@@ -149,6 +186,86 @@ function fixture({ title, supplier, currencies, details = '人工补录的说明
       };
     }
     document.querySelector('#cancel').onclick = () => modal.hidden = true;
+
+    const stockPicker = document.querySelector('#stock-workflow-picker');
+    const stockFilters = document.querySelector('#stock-workflow-filters');
+    const stockNumber = stockFilters.querySelector('input#requestmark');
+    const stockList = stockPicker.querySelector('.wea-crm-list-wrapper');
+    const stockTotal = document.querySelector('#stock-workflow-total');
+    const stockSelected = stockPicker.querySelector('.sortable-list');
+    const stockConfirm = document.querySelector('#stock-workflow-confirm');
+    const stockResults = ${JSON.stringify(stockResults)};
+    let selectedWorkflow;
+    document.querySelector('#stock-workflow-open').onclick = () => {
+      window.stockWorkflowActions.push('open');
+      stockPicker.hidden = false;
+    };
+    document.querySelector('#stock-workflow-advanced').onclick = () => {
+      window.stockWorkflowActions.push('advanced');
+      stockFilters.hidden = false;
+    };
+    document.querySelector('#stock-workflow-search').onclick = () => {
+      const number = stockNumber.value;
+      window.stockWorkflowActions.push('search:' + number);
+      stockFilters.hidden = true;
+      stockList.replaceChildren();
+      stockList.setAttribute('aria-busy', 'true');
+      stockTotal.hidden = true;
+      setTimeout(() => {
+        const matches = stockResults.filter(item => (item.searchNumber ?? item.number) === number);
+        for (const workflow of matches) {
+          const item = document.createElement('li');
+          const heading = document.createElement('div');
+          heading.className = 'item-top';
+          const caption = document.createElement('span');
+          caption.textContent = workflow.title;
+          heading.append(caption);
+          item.append(heading);
+          item.ondblclick = () => {
+            window.stockWorkflowActions.push('dblclick:' + workflow.number);
+            selectedWorkflow = workflow;
+            const selected = document.createElement('div');
+            selected.className = 'item-wrap';
+            selected.append(heading);
+            stockSelected.replaceChildren(selected);
+            item.remove();
+            stockConfirm.textContent = '确 定(1)';
+            stockConfirm.disabled = false;
+          };
+          stockList.append(item);
+        }
+        stockTotal.textContent = '共' + matches.length + '条';
+        stockTotal.hidden = false;
+        stockList.removeAttribute('aria-busy');
+      }, 50);
+    };
+    stockConfirm.onclick = () => {
+      window.stockWorkflowActions.push('confirm:' + selectedWorkflow.number);
+      const link = document.createElement('a');
+      link.textContent = selectedWorkflow.title;
+      link.title = selectedWorkflow.title;
+      link.onclick = () => {
+        const id = selectedWorkflow.popupId ?? selectedWorkflow.id;
+        window.stockWorkflowActions.push('detail:' + id);
+        window.open('${stockDetailPath}?requestid=' + id + '#/main/workflow/req?requestid=' + id);
+      };
+      const chip = document.createElement('li');
+      chip.className = 'ant-select-selection__choice__content';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'ant-select-selection__choice__remove';
+      remove.textContent = '移除';
+      remove.onclick = () => {
+        window.stockWorkflowActions.push('remove');
+        chip.remove();
+        document.querySelector('#stock-workflow-value').value = '';
+      };
+      chip.append(link, remove);
+      document.querySelector('#stock-workflow-link').replaceChildren(chip);
+      document.querySelector('#stock-workflow-value').value = selectedWorkflow.id;
+      stockPicker.hidden = true;
+    };
+    document.querySelector('#stock-workflow-cancel').onclick = () => stockPicker.hidden = true;
   </script>
 </body></html>`;
 }
@@ -157,13 +274,14 @@ async function openFixture(t, {
   title = contractTitle,
   supplier = '',
   currencies = ['人民币', '美元'],
+  stockResults = [stockWorkflow],
   hash = '#/main/workflow/req?iscreate=1',
 } = {}) {
   const context = await browser.newContext();
   t.after(() => context.close());
   await context.route('**/*', (route) => route.fulfill({
     contentType: 'text/html; charset=utf-8',
-    body: fixture({ title, supplier, currencies }),
+    body: stockDetail(new URL(route.request().url()), stockResults) ?? fixture({ title, supplier, currencies, stockResults }),
   }));
   const page = await context.newPage();
   page.setDefaultTimeout(2000);
@@ -244,24 +362,97 @@ test('leaves a missing or ambiguous lookup to the operator', async (t) => {
   }
 });
 
-test('allows draft saving once the three selections and requested attachment are present', async (t) => {
+test('allows draft saving once the required selections, stock workflow, and attachment are present', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'oa-contract-attachment-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const filename = '模拟合同附件.txt';
   const file = join(dir, filename);
   await writeFile(file, '模拟附件内容');
   const page = await openFixture(t);
-  const input = { oaUrl, fields: scenarioFields, attachments: [file] };
+  const input = { oaUrl, fields: { ...scenarioFields, 关联采购备货流程: stockOaNumber }, attachments: [file] };
 
-  assert.deepEqual(await checkDraftReady(page, input), ['我司合同签订主体', '币种', '印章名称', `附件 ${filename}`]);
+  assert.deepEqual(new Set(await checkDraftReady(page, input)), new Set([
+    '我司合同签订主体', '币种', '印章名称', '关联采购备货流程', `附件 ${filename}`,
+  ]));
   assert.deepEqual((await fillContractReview(page, input)).manual, []);
+  assert.equal(await page.locator('#stock-workflow-link a').innerText(), stockOaTitle);
+  assert.equal(page.context().pages().length, 1);
   assert.deepEqual(await checkDraftReady(page, input), [`附件 ${filename}`]);
   assert.deepEqual(await uploadContractAttachments(page, input), []);
   assert.equal(await page.locator('#attachments a').innerText(), filename);
   assert.deepEqual(await checkDraftReady(page, input), []);
+  const value = page.locator('#stock-workflow-value');
+  const selectedId = await value.inputValue();
+  await value.evaluate(input => { input.value = '73000'; });
+  assert.deepEqual(await checkDraftReady(page, input), ['关联采购备货流程']);
+  await value.evaluate((input, id) => { input.value = id; }, selectedId);
+  assert.deepEqual(await checkDraftReady(page, input), []);
   assert.equal(await saveContractReview(page, oaUrl), '12345');
   assert.equal(await page.evaluate(() => window.saveCount), 1);
   await verifyNoSubmit(page);
+});
+
+test('leaves the stock workflow unlinked when its exact number is missing or duplicated', async (t) => {
+  const duplicate = { ...stockWorkflow, title: '备货需求流程-重复编号', id: '970000002' };
+  for (const stockResults of [[], [stockWorkflow, duplicate]]) {
+    const page = await openFixture(t, { stockResults });
+    const { manual } = await fill(page, { fields: { 关联采购备货流程: stockOaNumber } });
+    assert.equal(manual.length, 1);
+    assert.equal(manual[0].name, '关联采购备货流程');
+    assert.equal(await page.locator('#stock-workflow-link a').count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.stockWorkflowActions), ['open', 'advanced', `search:${stockOaNumber}`]);
+    await verifyNoSubmit(page);
+  }
+});
+
+test('blocks saving when the unique stock result opens a different OA number or record ID', async (t) => {
+  const wrongNumber = { ...stockWorkflow, number: 'MDST-WCBH20991231998', searchNumber: stockOaNumber };
+  const wrongRecord = { ...stockWorkflow, popupId: '970000003' };
+  const input = { oaUrl, fields: { ...scenarioFields, 关联采购备货流程: stockOaNumber }, attachments: [] };
+  for (const result of [wrongNumber, wrongRecord]) {
+    const page = await openFixture(t, { stockResults: [result] });
+    const { manual } = await fillContractReview(page, input);
+    assert.equal(manual.length, 1);
+    assert.equal(manual[0].name, '关联采购备货流程');
+    assert.deepEqual(await checkDraftReady(page, input), ['关联采购备货流程']);
+    assert.deepEqual(await page.evaluate(() => window.stockWorkflowActions), [
+      'open', 'advanced', `search:${stockOaNumber}`, `dblclick:${result.number}`,
+      `confirm:${result.number}`, `detail:${result.popupId ?? result.id}`, 'remove',
+    ]);
+    assert.equal(await page.locator('#stock-workflow-link a').count(), 0);
+    assert.equal(page.context().pages().length, 1);
+    assert.equal(await page.evaluate(() => window.saveCount), 0);
+    await verifyNoSubmit(page);
+  }
+});
+
+test('checks a manually chosen stock workflow on resume and accepts only the requested OA number', async (t) => {
+  const field = '关联采购备货流程';
+  const wrong = { number: 'MDST-WCBH20991231998', title: '备货需求流程-其他库存', id: '970000002' };
+  const input = { oaUrl, fields: { ...scenarioFields, [field]: stockOaNumber }, attachments: [] };
+  for (const result of [stockWorkflow, wrong]) {
+    const page = await openFixture(t, { stockResults: [result] });
+    assert.deepEqual((await fill(page)).manual, []);
+    await page.locator('#stock-workflow-open').click();
+    await page.locator('#stock-workflow-advanced').click();
+    await page.locator('#stock-workflow-filters input#requestmark').fill(result.number);
+    await page.locator('#stock-workflow-search').click();
+    await page.locator('.wea-crm-list-wrapper > li').dblclick();
+    await page.locator('#stock-workflow-confirm').click();
+
+    assert.deepEqual(await checkDraftReady(page, input), [field]);
+    const expectedMissing = result.number === stockOaNumber ? [] : [field];
+    assert.deepEqual(await checkDraftReady(page, input, { verifyManualStock: true }), expectedMissing);
+    assert.deepEqual(await checkDraftReady(page, input), expectedMissing);
+    assert.equal(await page.locator('#stock-workflow-link a').innerText(), result.title);
+    assert.deepEqual(await page.evaluate(() => window.stockWorkflowActions), [
+      'open', 'advanced', `search:${result.number}`, `dblclick:${result.number}`,
+      `confirm:${result.number}`, `detail:${result.id}`,
+    ]);
+    assert.equal(page.context().pages().length, 1);
+    assert.equal(await page.evaluate(() => window.saveCount), 0);
+    await verifyNoSubmit(page);
+  }
 });
 
 test('reports a visible OA-mandatory field that is still blank', async (t) => {
@@ -295,8 +486,10 @@ test('rejects saving from a different origin or an existing form without clickin
   }
 });
 
-function purchaseContractFile({ filename, supplier, amount, terms }) {
-  const paragraphs = ['采购合同', '甲方：测试签约主体', `乙方：${supplier}`, `合计：人民币${amount}元`, `付款方式：${terms}`]
+function purchaseContractFile({ filename, supplier, amount, terms, stockNumber }) {
+  const lines = ['采购合同', '甲方：测试签约主体', `乙方：${supplier}`, `合计：人民币${amount}元`, `付款方式：${terms}`];
+  if (stockNumber) lines.push(`备货OA号：${stockNumber}`);
+  const paragraphs = lines
     .map(line => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`).join('');
   const contents = zipSync({
     '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
@@ -367,13 +560,14 @@ test('saves separate OA drafts through the local assistant before and after a ma
   const formPath = new URL(formUrl).pathname;
   let requestId = 12345;
   await context.route('http://oa.test/**', (route) => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
     if (path !== '/wui/index.html' && path !== formPath) return route.fulfill({ status: 404 });
     return route.fulfill({
       contentType: 'text/html; charset=utf-8',
-      body: path === '/wui/index.html'
+      body: stockDetail(url, [stockWorkflow]) ?? (path === '/wui/index.html'
         ? `<a href="${formUrl}" target="_blank">合同评审流程</a>`
-        : fixture({ title: contractTitle, supplier: '', currencies: ['人民币'], details: '', requestId: requestId++ }),
+        : fixture({ title: contractTitle, supplier: '', currencies: ['人民币'], details: '', requestId: requestId++ })),
     });
   });
 
@@ -390,7 +584,7 @@ test('saves separate OA drafts through the local assistant before and after a ma
   const title = '示例采购合同';
   const terms = '验收完成并收到发票后30个工作日内支付全部货款。';
   await wizard.locator('#contract-file').setInputFiles(purchaseContractFile({
-    filename, supplier: '测试供应商', amount: '125.50', terms,
+    filename, supplier: '测试供应商', amount: '125.50', terms, stockNumber: stockOaNumber,
   }));
   await wizard.locator('#import-status').filter({ hasText: /文件已读取/ }).waitFor({ timeout: 10000 });
   await wizard.locator('#company').fill(scenarioFields.我司合同签订主体);
@@ -402,6 +596,8 @@ test('saves separate OA drafts through the local assistant before and after a ma
   await wizard.locator('#contract-nature').selectOption('原材料/成品采购合同');
   assert.equal(await wizard.locator('#payment').inputValue(), '有账期');
   assert.equal(await wizard.locator('#terms').inputValue(), '票到30天');
+  assert.equal(await wizard.locator('#stock-oa-status').inputValue(), 'yes');
+  assert.equal(await wizard.locator('#stock-oa-number').inputValue(), stockOaNumber);
   await wizard.locator('#details').fill(terms);
 
   const response = wizard.waitForResponse(result => new URL(result.url()).pathname === '/api/run');
@@ -415,6 +611,11 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.equal(await filledForm.locator('#attachments a').innerText(), filename);
   assert.equal(await filledForm.locator('#payment-term').inputValue(), '票到30天');
   assert.equal(await filledForm.locator('#details').inputValue(), terms);
+  assert.equal(await filledForm.locator('#stock-workflow-link a').innerText(), stockOaTitle);
+  assert.deepEqual(await filledForm.evaluate(() => window.stockWorkflowActions), [
+    'open', 'advanced', `search:${stockOaNumber}`, `dblclick:${stockOaNumber}`,
+    `confirm:${stockOaNumber}`, `detail:${stockWorkflow.id}`, 'save',
+  ]);
   assert.equal(await filledForm.evaluate(() => window.saveCount), 1);
   await verifyNoSubmit(filledForm);
 
@@ -439,6 +640,9 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.equal(await wizard.locator('#amount').inputValue(), '378.90');
   assert.equal(await wizard.locator('#payment').inputValue(), '有账期');
   assert.equal(await wizard.locator('#terms').inputValue(), '票到120天');
+  assert.equal(await wizard.locator('#stock-oa-status').inputValue(), '');
+  assert.equal(await wizard.locator('#stock-oa-number').inputValue(), '');
+  await wizard.locator('#stock-oa-status').selectOption('no');
   await wizard.locator('#stamp').fill(scenarioFields.印章名称);
   await wizard.getByRole('button', { name: '填表并保存' }).click();
   await wizard.locator('#request-id').filter({ hasText: '草稿记录 ID 12346' }).waitFor({ timeout: 20000 });
@@ -449,6 +653,8 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.equal(await nextForm.locator('#supplier').inputValue(), nextSupplier);
   assert.equal(await nextForm.locator('#attachments a').innerText(), nextFile);
   assert.equal(await nextForm.locator('#payment-term').inputValue(), '票到120天');
+  assert.equal(await nextForm.locator('#stock-workflow-link a').count(), 0);
+  assert.deepEqual(await nextForm.evaluate(() => window.stockWorkflowActions), ['save']);
   assert.equal(await nextForm.evaluate(() => window.saveCount), 1);
   await verifyNoSubmit(nextForm);
   assert.equal(await filledForm.locator('#requestname').inputValue(), title);

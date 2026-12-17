@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { REQUIRED_FIELDS } from './contract-input.mjs';
+import { REQUIRED_FIELDS, stockOaNumber } from './contract-input.mjs';
 
 const TEXT_FIELDS = ['标题', '客户/供应商', '合计金额', '合同详情'];
 const LOOKUP_FIELDS = ['我司合同签订主体', '办公地点', '币种', '印章名称', '关联采购备货流程', '相关流程'];
@@ -9,6 +9,9 @@ const FIELD_ORDER = [
   '合计金额', '合同详情', '印章名称', '关联采购备货流程', '相关流程', '标题',
 ];
 const TIMEOUT = 4000;
+const STOCK_TIMEOUT = 10000;
+const STOCK_FIELD = '关联采购备货流程';
+const verifiedStock = new WeakMap();
 
 function exactText(text) {
   const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -118,6 +121,112 @@ async function setLookup(page, cell, value) {
   }
 }
 
+function stockSelection(cell) {
+  return cell.evaluate(element => ({
+    links: [...element.querySelectorAll('a')].filter(link => link.getClientRects().length)
+      .map(link => [link.innerText.trim(), link.title, link.getAttribute('href'), link.getAttribute('onclick')]),
+    values: [...element.querySelectorAll('input[type="hidden"]')].map(input => input.value.trim())
+      .filter(value => value && !/^(?:0|null|\[\])$/u.test(value)),
+  }));
+}
+
+function matchesStock(page, selection, number) {
+  const proof = verifiedStock.get(page);
+  return proof?.number === number && proof.selection === JSON.stringify(selection);
+}
+
+async function verifyStockDetail(page, link, selection, number) {
+  const [requestId] = selection.values;
+  if (selection.links.length !== 1 || selection.values.length !== 1) {
+    throw new Error('OA 未回显唯一的备货关联');
+  }
+
+  const origin = new URL(page.url()).origin;
+  const options = { timeout: STOCK_TIMEOUT };
+  let details;
+  try {
+    [details] = await Promise.all([page.waitForEvent('popup', options), link.click(options)]);
+    const isLinkedRequest = url => {
+      const openedId = draftRequestId(url, origin);
+      return Boolean(openedId) && (!/^[1-9]\d*$/u.test(requestId) || openedId === requestId);
+    };
+    await details.waitForURL(isLinkedRequest, { ...options, waitUntil: 'commit' });
+    const field = fieldCell(details, '流程编号');
+    const shown = (await field.innerText(options)).trim();
+    if (!isLinkedRequest(details.url()) || stockOaNumber(shown) !== number) {
+      throw new Error(`OA 关联详情的编号与 ${number} 不一致，请核对`);
+    }
+  } catch (error) {
+    if (error.message.startsWith('OA ')) throw error;
+    throw new Error('OA 没有打开可核对编号的原流程，请核对查阅权限', { cause: error });
+  } finally {
+    await details?.close().catch(() => {});
+  }
+}
+
+async function verifyStockSelection(page, cell, selection, number) {
+  const link = visible(cell.locator('.ant-select-selection__choice__content a'));
+  await verifyStockDetail(page, link, selection, number);
+  const verified = JSON.stringify(selection);
+  if (JSON.stringify(await stockSelection(cell)) !== verified) throw new Error('OA 关联已变更，请重新核对');
+  verifiedStock.set(page, { number, selection: verified });
+}
+
+async function setStockLookup(page, cell, number) {
+  const current = await stockSelection(cell);
+  if (matchesStock(page, current, number)) return;
+  const link = visible(cell.locator('.ant-select-selection__choice__content a'));
+  if (current.links.length || current.values.length) {
+    await verifyStockSelection(page, cell, current, number);
+    return;
+  }
+
+  const controls = { timeout: STOCK_TIMEOUT };
+  const modal = visible(page.locator('.ant-modal'));
+  if (await modal.count()) throw new Error('请关闭前一个选择窗口再操作');
+  await cell.getByRole('button').click(controls);
+  let selected;
+  try {
+    await modal.locator('button.wea-workflow-serch-condition').click(controls);
+    const searchInput = visible(modal.locator('.wea-form-item:has(.wea-form-item-label[title="编号"]) input#requestmark'));
+    await searchInput.fill(number, controls);
+    if (await searchInput.inputValue(controls) !== number) throw new Error('OA 编号搜索框未接受完整编号');
+    await visible(modal.getByRole('button', { name: /^搜\s*索$/u })).click(controls);
+    await searchInput.waitFor({ state: 'hidden', ...controls });
+
+    const resultCount = visible(modal.getByText(/^共\s*1\s*条$/u));
+    await resultCount.waitFor(controls).catch(() => {
+      throw new Error(`没有查到唯一的备货 OA 流程 ${number}，请核对编号与查阅权限`);
+    });
+    await visible(modal.locator('.ant-spin-spinning')).first().waitFor({ state: 'hidden', ...controls });
+    const results = visible(modal.locator('.wea-crm-list-wrapper > li'));
+    const right = visible(modal.locator('.sortable-list .item-wrap'));
+    if (await resultCount.count() !== 1 || await results.count() !== 1 || await right.count()) {
+      throw new Error('没有唯一的备货流程，或右侧已有其他关联，请在 OA 核对');
+    }
+    const title = (await results.locator('.item-top span').innerText(controls)).trim();
+    await results.dblclick(controls);
+    await right.locator('.item-top span').filter({ hasText: exactText(title) }).waitFor(controls);
+    if (await right.count() !== 1) throw new Error('OA 右侧已选区域出现多条流程，请核对');
+
+    const footer = modal.locator('.ant-modal-footer');
+    await footer.getByRole('button', { name: /^确\s*[认定]\s*[(（]\s*1\s*[)）]$/u }).click(controls);
+    await modal.waitFor({ state: 'hidden', ...controls });
+    await link.filter({ hasText: exactText(title) }).waitFor(controls);
+    selected = await stockSelection(cell);
+    await verifyStockSelection(page, cell, selected, number);
+  } catch (error) {
+    const cancel = visible(modal.locator('.ant-modal-footer').getByRole('button', { name: /^取\s*消$/u }));
+    if (await cancel.count() === 1) await cancel.click({ timeout: TIMEOUT }).catch(() => {});
+    if (selected && selected.values.length === 1 && JSON.stringify(selected) === JSON.stringify(await stockSelection(cell))) {
+      await link.hover({ timeout: TIMEOUT }).catch(() => {});
+      const remove = visible(cell.locator('.ant-select-selection__choice__remove'));
+      if (await remove.count() === 1) await remove.click({ timeout: TIMEOUT }).catch(() => {});
+    }
+    throw error;
+  }
+}
+
 export async function fillContractReview(page, { oaUrl, fields }) {
   const filled = [];
   const manual = [];
@@ -127,7 +236,9 @@ export async function fillContractReview(page, { oaUrl, fields }) {
     try {
       const cell = fieldCell(page, name);
       if (await cell.count() !== 1) throw new Error('当前表单没有唯一的可见字段，请核对表单和前置选项');
-      if (TEXT_FIELDS.includes(name)) await setText(page, cell, name, fields[name]);
+      const stock = name === STOCK_FIELD ? stockOaNumber(fields[name]) : '';
+      if (stock) await setStockLookup(page, cell, stock);
+      else if (TEXT_FIELDS.includes(name)) await setText(page, cell, name, fields[name]);
       else if (LOOKUP_FIELDS.includes(name)) await setLookup(page, cell, fields[name]);
       else await setDropdown(page, cell, fields[name]);
       filled.push(name);
@@ -168,7 +279,7 @@ export async function uploadContractAttachments(page, { oaUrl, attachments }) {
   return manual;
 }
 
-export async function checkDraftReady(page, { oaUrl, fields, attachments }) {
+export async function checkDraftReady(page, { oaUrl, fields, attachments, stockOa }, { verifyManualStock = false } = {}) {
   await assertContractPage(page, oaUrl);
   const missing = [];
   for (const name of REQUIRED_FIELDS) {
@@ -182,6 +293,22 @@ export async function checkDraftReady(page, { oaUrl, fields, attachments }) {
         await visible(cell.locator('.ant-select-selection-selected-value')
           .filter({ hasText: exactText(fields[name]) })).count() !== 1) {
       missing.push(name);
+    }
+  }
+  const stock = fields[STOCK_FIELD];
+  if (stock || stockOa === 'no') {
+    const cell = fieldCell(page, STOCK_FIELD);
+    const selected = await cell.count() === 1 ? await stockSelection(cell) : null;
+    if (stock) {
+      const number = stockOaNumber(stock);
+      if (verifyManualStock && number && selected?.links.length === 1 && !matchesStock(page, selected, number)) {
+        await verifyStockSelection(page, cell, selected, number).catch(() => {});
+      }
+      const ok = selected && (number ? matchesStock(page, selected, number) :
+        selected.links.length === 1 && selected.links[0][0] === stock);
+      if (!ok) missing.push(STOCK_FIELD);
+    } else if (selected?.links.length || selected?.values.some(Boolean)) {
+      missing.push('核对已有的采购备货关联');
     }
   }
   const marked = await page.locator('td.etype_2:visible').evaluateAll(labels => labels.flatMap(label => {

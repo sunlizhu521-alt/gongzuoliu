@@ -7,7 +7,7 @@ import { dirname, extname, join, parse } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
-import { validateContractInput } from './contract-input.mjs';
+import { stockOaNumber, validateContractInput } from './contract-input.mjs';
 import { launchOaBrowser } from './oa-browser.mjs';
 
 const source = dirname(fileURLToPath(import.meta.url));
@@ -93,8 +93,8 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
     status = { oaUrl: status.oaUrl, state, message, ...extra };
   }
 
-  async function saveWhenReady(warnings = []) {
-    const missing = await checkDraftReady(form, input);
+  async function saveWhenReady(warnings = [], options) {
+    const missing = await checkDraftReady(form, input, options);
     if (missing.length || warnings.length) {
       const message = [...warnings, ...(missing.length ? [`请在 OA 补齐 ${missing.join('、')}`] : [])].join('。');
       setStatus('needs-input', message);
@@ -171,6 +171,15 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       try {
         const data = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
         input = await validateContractInput({ oaUrl: data.oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
+        input.stockOa = data.stockOa;
+        const stock = input.fields.关联采购备货流程;
+        if (input.stockOa === 'yes') {
+          const number = stockOaNumber(stock);
+          if (!number) throw new Error('请填写完整的备货 OA 号。');
+          input.fields.关联采购备货流程 = number;
+        } else if (input.stockOa !== 'no' || stock) {
+          throw new Error('请确认这份合同是否有备货 OA 号。');
+        }
         input.fields.标题 = parse(input.attachments[0]).name;
         status.oaUrl = input.oaUrl;
         await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
@@ -186,8 +195,8 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
 
     if (request.url === '/api/resume') {
       if (status.state !== 'needs-input') return sendJson(response, 409, { error: '当前没有需要复查的合同。' });
-      setStatus('running', '正在重新检查必填项和附件。');
-      void saveWhenReady().catch(fail);
+      setStatus('running', '正在重新检查必填项、关联和附件。');
+      void saveWhenReady([], { verifyManualStock: true }).catch(fail);
       return sendJson(response, 200, status);
     }
     return sendJson(response, 404, { error: '操作不存在。' });

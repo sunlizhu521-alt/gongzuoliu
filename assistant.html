@@ -136,6 +136,18 @@
             <label for="stamp">印章名称 <span aria-hidden="true">*</span></label>
             <input id="stamp" name="印章名称" required autocomplete="off">
           </div>
+          <div class="field half">
+            <label for="stock-oa-status">是否有备货 OA <span aria-hidden="true">*</span></label>
+            <select id="stock-oa-status" required>
+              <option value="">请选择</option>
+              <option value="yes">有</option>
+              <option value="no">无</option>
+            </select>
+          </div>
+          <div id="stock-oa-number-field" class="field half" hidden>
+            <label for="stock-oa-number">备货 OA 编号 <span aria-hidden="true">*</span></label>
+            <input id="stock-oa-number" name="关联采购备货流程" pattern=".*\S.*" autocomplete="off" disabled>
+          </div>
           <div class="field">
             <label for="supplier">客户/供应商</label>
             <input id="supplier" name="客户/供应商">
