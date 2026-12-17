@@ -126,16 +126,32 @@ function displayPercentage(raw) {
   return `${whole}${rest ? `.${rest}` : ''}%`;
 }
 
+function sheetColumn(column) {
+  return [...column].reduce((value, letter) => value * 26 + letter.charCodeAt(0) - 64, 0) - 1;
+}
+
 function sheetRows(bytes, strings, percentages) {
   const rows = [];
+  const rowNumbers = [];
+  const verticalMerges = [];
+  let rowNumber = 0;
   let row, cell, insideText = false, phonetic = false;
   parseXml(bytes, {
     open(tag, attributes) {
-      if (tag === 'row') row = [];
+      if (tag === 'row') {
+        row = [];
+        rowNumber = Number(attributes.r) || rowNumber + 1;
+      }
       if (tag === 'c' && row) {
         const column = attributes.r?.match(/^([A-Z]{1,3})\d+$/)?.[1];
-        const index = column ? [...column].reduce((value, letter) => value * 26 + letter.charCodeAt(0) - 64, 0) - 1 : row.length;
+        const index = column ? sheetColumn(column) : row.length;
         if (index < 16384) cell = { index, type: attributes.t, style: attributes.s, value: '' };
+      }
+      if (tag === 'mergeCell') {
+        const range = attributes.ref?.match(/^([A-Z]{1,3})(\d+):[A-Z]{1,3}(\d+)$/);
+        if (range && Number(range[2]) < Number(range[3])) {
+          verticalMerges.push({ column: sheetColumn(range[1]), start: Number(range[2]), end: Number(range[3]) });
+        }
       }
       if (tag === 'rPh') phonetic = true;
       if (cell && !phonetic && (tag === 'v' || tag === 't')) insideText = true;
@@ -155,12 +171,15 @@ function sheetRows(bytes, strings, percentages) {
         cell = undefined;
       }
       if (tag === 'row' && row) {
-        if (row.length) rows.push(row);
+        if (row.length) {
+          rows.push(row);
+          rowNumbers.push(rowNumber);
+        }
         row = undefined;
       }
     },
   });
-  return rows;
+  return { rows, rowNumbers, verticalMerges };
 }
 
 const labelKey = value => value.normalize('NFKC').replace(/\s/g, '');
@@ -169,12 +188,13 @@ const SELLER = /^(?:供应方\(乙方\)|供货方\(乙方\)|卖方\(乙方\)|乙
 const TOTAL = /^(?:(?:含税运?)?合计|合同(?:合计|总金额|总价)|价税合计)(?:\((?:人民币|元|小写)\))*$/;
 const STOCK_OA_LABEL = /(?:(?:关联\s*(?:的\s*)?)?(?:OA\s*)?(?:采购\s*)?备货(?:\s*OA)?(?:\s*(?:需求\s*)?流程)?(?:\s*(?:编号|单号|号))?|OA\s*(?:流程\s*)?(?:编号|单号|号))/.source;
 const STOCK_OA_NUMBER = /MDST-(?:WCBH|DZZPPJ)\d{11}(?![A-Z0-9_-]|\.\d)/.source;
-const STOCK_OA_LIST = STOCK_OA_NUMBER + '(?:\\s*[,、;/]\\s*' + STOCK_OA_NUMBER + ')*';
+const STOCK_OA_LIST = STOCK_OA_NUMBER + '(?:\\s*(?:[,、;/]|以及|或者|和|与|及|或)\\s*' + STOCK_OA_NUMBER + ')*';
 const STOCK_OA_CELL = new RegExp('^(?:流程编号\\s*:\\s*)?[("「]?\\s*(' + STOCK_OA_LIST + ')\\s*[)"」]?$', 'iu');
 const STOCK_OA_INLINE = new RegExp('(?:^|[\\s,;。(])(?:(?:本合同)?(?:对应|依据|根据|参照|参见|按)\\s*)?' +
-  STOCK_OA_LABEL + '\\s*(?:\\(\\s*(?:流程编号|编号|单号)\\s*)?(?:[:=]|为|是)?\\s*[("「]?\\s*(' + STOCK_OA_LIST + ')', 'giu');
+  STOCK_OA_LABEL + '\\s*(?:\\(\\s*(?:流程编号|编号|单号)\\s*)?(?:[:=]|为|是)?\\s*[("「]?\\s*' + STOCK_OA_NUMBER, 'iu');
 const STOCK_OA_HEADER = new RegExp('^' + STOCK_OA_LABEL + ':?$', 'iu');
-const STOCK_OA_IN_REMARK = new RegExp('(?<![A-Z0-9_-])' + STOCK_OA_NUMBER, 'giu');
+const STOCK_OA_TOKEN = new RegExp('(?<![A-Z0-9_-])' + STOCK_OA_NUMBER, 'giu');
+const INACTIVE_STOCK_OA = /(?:历史|旧|原|上期)\s*(?:备货(?:\s*OA)?(?:流程)?|流程|OA)?\s*(?:编号|单号|号)|作废|无效|失效|撤销|停用|取消关联|(?:勿|不要|不再|无需)(?:使用|关联|采用)/iu;
 
 function valuesFor(rows, label, accepts = value => Boolean(value)) {
   const values = [];
@@ -194,8 +214,12 @@ function valuesFor(rows, label, accepts = value => Boolean(value)) {
 
 function stockOaReferences(rows, remarks) {
   const candidates = new Set();
-  function collect(list) {
-    for (const number of list.split(/[,、;/]/u)) candidates.add(number.trim().toUpperCase());
+  let inactive = false;
+  function collect(list, context = list) {
+    for (const match of list.matchAll(STOCK_OA_TOKEN)) {
+      if (INACTIVE_STOCK_OA.test(context)) inactive = true;
+      else candidates.add(match[0].toUpperCase());
+    }
   }
   function cellList(value) {
     return value?.trim().normalize('NFKC').match(STOCK_OA_CELL)?.[1];
@@ -204,7 +228,7 @@ function stockOaReferences(rows, remarks) {
     row.forEach((cell, column) => {
       if (!cell) return;
       const source = cell.trim().normalize('NFKC');
-      for (const match of source.matchAll(STOCK_OA_INLINE)) collect(match[1]);
+      if (STOCK_OA_INLINE.test(source)) collect(source);
       if (!STOCK_OA_HEADER.test(source)) return;
 
       const adjacent = cellList(row.slice(column + 1).find(Boolean));
@@ -218,10 +242,8 @@ function stockOaReferences(rows, remarks) {
       }
     });
   });
-  for (const remark of remarks) {
-    for (const match of remark.normalize('NFKC').matchAll(STOCK_OA_IN_REMARK)) collect(match[0]);
-  }
-  return [...candidates];
+  for (const remark of remarks) collect(remark.normalize('NFKC'));
+  return { numbers: [...candidates], inactive };
 }
 
 function amountFrom(value) {
@@ -231,7 +253,7 @@ function amountFrom(value) {
   return `${whole}.${(match[2] || '').padEnd(2, '0')}`;
 }
 
-function materialTable(rows) {
+function materialTable(rows, sheet) {
   const header = rows.findIndex(row => row.some(cell => cell && /^(?:物料|产品|货物)名称$/.test(labelKey(cell))));
   const items = [];
   const remarks = [];
@@ -243,12 +265,27 @@ function materialTable(rows) {
   const quantity = column(/^(?:采购)?数量$/);
   const unit = column(/^单位$/);
   const remark = column(/^备注[:：]?$/);
-  for (const row of rows.slice(header + 1)) {
-    if (!row[name] || (serial >= 0 && !/^\d+$/.test(row[serial] || ''))) break;
-    if (quantity >= 0 && !/^\d+(?:\.\d+)?$/.test(row[quantity] || '')) break;
+  const continuationEnds = new Map();
+  for (const { column, start, end } of sheet?.verticalMerges ?? []) {
+    if (column === name || column === serial) {
+      continuationEnds.set(start, Math.max(end, continuationEnds.get(start) ?? 0));
+    }
+  }
+  let continuationEnd = 0;
+  for (let index = header + 1; index < rows.length; index++) {
+    const row = rows[index];
+    const startsItem = row[name] && (serial < 0 || /^\d+$/.test(row[serial] || '')) &&
+      (quantity < 0 || /^\d+(?:\.\d+)?$/.test(row[quantity] || ''));
+    const sheetRow = sheet?.rowNumbers[index];
+    if (!startsItem) {
+      if (!sheetRow || sheetRow > continuationEnd) break;
+      if (row[remark]) remarks.push(row[remark]);
+      continue;
+    }
     const count = row[quantity] ? `${row[quantity]}${row[unit] || ''}` : '';
     items.push([row[code], row[name], count].filter(Boolean).join(' '));
     if (row[remark]) remarks.push(row[remark]);
+    continuationEnd = continuationEnds.get(sheetRow) ?? 0;
   }
   return { items, remarks };
 }
@@ -264,28 +301,40 @@ function deliveryDate(rows) {
   return dates.length && dates.every(date => date && date === dates[0]) ? dates[0] : '';
 }
 
-function advanceOption(rows, payment) {
+function selectedPayment(text) {
+  return text.normalize('NFKC').replace(/[□☐▢][^□☐▢☑☒✓√■\r\n。;；]*/gu, '')
+    .replace(/[☑☒✓√■]/gu, ' ').trim();
+}
+
+const PAYMENT_CLAUSE = /[^,，。;；\r\n]+/gu;
+const PAYMENT_METHOD = /(?:票到|收票|先款后货|先货后款|货到付款|款到(?:发货|交货|交付)|预付(?:款)?|预先付款|定金|(?:收到|取得|收取|签收)发票)/u.source;
+const NEGATED_PAYMENT = new RegExp(
+  '(?:并非|非|不是|不得(?:采用|按)?|不(?:再)?(?:采用|执行|适用|实行|要求|支付|使用|按|需|用)?|无需|取消|如需|若需)\\s*(?:按|以)?\\s*' + PAYMENT_METHOD +
+  '|' + PAYMENT_METHOD + '[^,，。;；]{0,20}(?:不适用|已作废|已取消)',
+  'u',
+);
+
+function advanceOption(rows, payment, affirmative, cashOnDelivery) {
   const rowValues = valuesFor(rows, /^(?:预付款比例|预付比例|定金比例)$/).filter(value => !/^[-—/／]+$/.test(value));
   const amounts = [];
-  const noAdvance = /^(?:不涉及|不适用|无|零|0(?:\.0*)?%?)$|(?:无需|不需|不设|不存在|无)(?:支付|收取)?(?:任何)?(?:预付(?:款)?|定金)/;
+  const noAdvance = /^(?:不涉及|不适用|无|零|0(?:\.0*)?%?)$|(?:无需|不需|不设|不存在|无)(?:支付|收取)?(?:任何)?(?:预付款|预付(?!款)|定金)(?!\s*\d)/;
   for (const raw of rowValues) {
-    const value = raw.normalize('NFKC');
+    const value = selectedPayment(raw);
     if (noAdvance.test(value)) amounts.push(0);
     else {
       const match = value.match(/^(-?\d+(?:\.\d+)?)\s*%(?:\s*\([^%]+\))?$/);
       if (match) amounts.push(Number(match[1]));
     }
   }
-  const paymentText = payment.join(' ').normalize('NFKC');
   const advanceWords = /预付款?|预先付款|定金/;
-  if (noAdvance.test(paymentText)) amounts.push(0);
+  if (noAdvance.test(payment) || (cashOnDelivery && advanceWords.test(payment) && !advanceWords.test(affirmative))) amounts.push(0);
   const before = /(?:预付款(?:比例)?|预付(?:款项)?|定金(?:比例)?)\s*(?:为|比例为|项目总额的|总价的|总额的|合同金额的|货款的|[:：])?\s*(-?\d+(?:\.\d+)?)\s*%/g;
   const after = /(-?\d+(?:\.\d+)?)\s*%\s*(?:的|作为|为)?\s*(?:预付款|定金)/g;
-  for (const match of [...paymentText.matchAll(before), ...paymentText.matchAll(after)]) amounts.push(Number(match[1]));
+  for (const match of [...affirmative.matchAll(before), ...affirmative.matchAll(after)]) amounts.push(Number(match[1]));
 
   const unique = [...new Set(amounts)];
-  if (!rowValues.length && !advanceWords.test(paymentText)) return undefined;
-  if (unique.length !== 1 || unique[0] < 0 || unique[0] > 100) return '';
+  if (!rowValues.length && !advanceWords.test(payment)) return undefined;
+  if (unique.length !== 1 || unique[0] < 0 || unique[0] > 100 || (cashOnDelivery && unique[0] > 0)) return '';
   const [percent] = unique;
   if (percent === 0) return '预付款0%（货到付款）';
   if (percent <= 30) return '预付款小于等于30%';
@@ -294,13 +343,14 @@ function advanceOption(rows, payment) {
   return FULL_ADVANCE;
 }
 
-function extractFields(rows, { includeMaterialRemarks = false } = {}) {
+function extractFields(rows, sheet) {
   const fields = {};
   const notices = [];
-  const { items, remarks } = materialTable(rows);
-  const stockOrders = stockOaReferences(rows, includeMaterialRemarks ? remarks : []);
-  if (stockOrders.length === 1) fields.关联采购备货流程 = stockOrders[0];
-  if (stockOrders.length > 1) notices.push('合同中识别到多个备货 OA 编号，请核对后手动填写「关联采购备货流程」。');
+  const { items, remarks } = materialTable(rows, sheet);
+  const { numbers, inactive } = stockOaReferences(rows, sheet ? remarks : []);
+  if (numbers.length === 1 && !inactive) fields.关联采购备货流程 = numbers[0];
+  if (numbers.length > 1) notices.push('合同中识别到多个备货 OA 编号，请核对后手动填写「关联采购备货流程」。');
+  if (inactive) notices.push('合同提到历史或作废的备货 OA 编号，请核对后手动填写「关联采购备货流程」。');
   const company = value => value.length <= 120 && /[\p{Script=Han}A-Za-z]/u.test(value) &&
     !/^(?:供应方|采购方|甲方|乙方|买方|卖方|地址|联系人)(?:[（(：:]|$)/.test(value);
   for (const [name, pattern] of [['我司合同签订主体', BUYER], ['客户/供应商', SELLER]]) {
@@ -332,33 +382,43 @@ function extractFields(rows, { includeMaterialRemarks = false } = {}) {
   }
 
   const payment = valuesFor(rows, /^(?:付款方式|付款条件|支付方式|结算方式)$/);
-  const term = valuesFor(rows, /^(?:采购合同账期|账期)$/).join(' ');
-  const noTerm = /^(?:无账期)$|[☑✓√■]\s*无账期/.test(term.trim());
-  const withTerm = /^(?:有账期)$|[☑✓√■]\s*有账期/.test(term.trim());
-  const paymentText = payment.length === 1 ? payment[0].normalize('NFKC') : '';
+  const terms = valuesFor(rows, /^(?:采购合同账期|账期)$/).map(selectedPayment).join(' ');
+  const noTerm = /无账期/.test(terms);
+  const withTerm = /有账期/.test(terms);
+  const selected = payment.map(selectedPayment);
+  const chosen = selected.map(text => text.replace(PAYMENT_CLAUSE, clause => NEGATED_PAYMENT.test(clause) ? '' : clause));
+  const paymentText = payment.length === 1 ? chosen[0] : '';
   const invoiceReceipt = /(?:(?:收到|收取|取得|签收|收讫)(?:[^，。；,;\d]{0,18})?发票|收票|票到|发票(?:到达|收到|送达))(?:之日(?:起)?|日起)?[\s后自:：]*(\d{1,3})\s*(?:个\s*)?(?:工作日|天|日)/g;
   const invoiceMatch = [...paymentText.matchAll(invoiceReceipt)];
   const calendarDates = /(?:每月|(?:\d{4}\s*年\s*)?\d{1,2}\s*月)\s*(?:\d{1,2}\s*[日号]?\s*[-—–~至到]\s*)?\d{1,2}\s*[日号]/g;
   const singleDeadline = [...paymentText.replace(calendarDates, '').matchAll(/\d+\s*(?:个\s*)?(?:工作日|天|日)/g)].length === 1;
   const days = singleDeadline && invoiceMatch.length === 1 && invoiceMatch[0][1];
-  const advance = advanceOption(rows, payment);
-  const chosenPayment = paymentText.replace(/[□☐▢]\s*(?:先款后货|款到(?:发货|交货|交付)|先货后款|货到付款)/g, '');
-  const paidBeforeDelivery = /先款后货|款到(?:发货|交货|交付)|(?:付清(?:全部|全额)?(?:货款|合同款|全款)|(?:全款|全部货款)到账|(?:全额|一次性)[^。;]{0,22}(?:付款|支付)[^。;]{0,18}(?:付款|到账))(?:后|方可|才)[^。;]{0,24}(?:发货|交货|交付|送至|送货)/.test(chosenPayment);
-  const laterPayment = /先货后款|货到付款|分期|分批付款|尾款|余款|(?:到货|收货|验收|发货|交货|交付)后[^。;]{0,18}(?:付款|结算)/.test(chosenPayment);
-  const conditionalAdvance = /(?:并非|非|不(?:是|采用|执行|适用|实行|要求)?|不得(?:要求)?|如需|若需)\s*(?:先款后货|款到(?:发货|交货|交付))/.test(chosenPayment);
-  const fullBeforeDelivery = paidBeforeDelivery && !laterPayment && !conditionalAdvance && !withTerm && !invoiceMatch.length &&
+  const cashOnDelivery = /先货后款|货到付款/.test(paymentText);
+  const advance = advanceOption(rows, selected.join('。'), chosen.join('。'), cashOnDelivery);
+  const paidBeforeDelivery = /先款后货|款到(?:发货|交货|交付)|(?:付清(?:全部|全额)?(?:货款|合同款|全款)|(?:全款|全额货款|全部货款)到账|(?:全额|一次性)[^。;，]{0,12}(?:付款|支付)(?:全部货款|全款)?)(?:后|方可|才)[^。;]{0,24}(?:发货|交货|交付|送至|送货)/.test(paymentText);
+  const laterPayment = /分期|分批付款|尾款|余款|(?:到货|收货|验收|发货|交货|交付)后[^。;]{0,18}(?:付款|结算)/.test(paymentText);
+  const fullBeforeDelivery = paidBeforeDelivery && !cashOnDelivery && !laterPayment && !withTerm && !invoiceMatch.length &&
     (advance === undefined || advance === FULL_ADVANCE);
-  if (days && INVOICE_DAYS.has(days) && !noTerm && !/分期|月结/.test(paymentText)) {
+  const conflictingPayment = (cashOnDelivery && (paidBeforeDelivery || invoiceMatch.length > 0)) ||
+    (paidBeforeDelivery && invoiceMatch.length > 0 && advance === undefined && !laterPayment);
+  if (days && INVOICE_DAYS.has(days) && !noTerm && !conflictingPayment && !/分期|月结/.test(paymentText)) {
     fields.采购合同账期 = '有账期';
     fields.有账期 = `票到${days}天`;
-  } else if ((noTerm && !withTerm && !days) || fullBeforeDelivery) {
+  } else if ((noTerm && !withTerm && !days && !conflictingPayment) || fullBeforeDelivery) {
     fields.采购合同账期 = '无账期';
   } else {
+    if (withTerm || invoiceMatch.length || conflictingPayment ||
+        (!cashOnDelivery && payment.some(text => /票到|收票|发票.*\d+\s*(?:个?工作日|天|日)/.test(text)))) {
+      fields.采购合同账期 = '';
+    }
     notices.push('请按合同原文核对采购合同账期和付款档位。');
   }
-  if (advance !== undefined) fields.预付款比例 = advance;
+  const noPrepaymentChoice = !cashOnDelivery && !days && !paidBeforeDelivery &&
+    payment.some(text => /[□☐▢]\s*(?:先款后货|预付|定金)/.test(text));
+  if (conflictingPayment || (advance === undefined && noPrepaymentChoice)) fields.预付款比例 = '';
+  else if (advance !== undefined) fields.预付款比例 = advance;
   else if (fullBeforeDelivery) fields.预付款比例 = FULL_ADVANCE;
-  if (advance === '') notices.push('合同提及预付款或定金，请核对并选择「预付款比例」。');
+  if (fields.预付款比例 === '') notices.push('合同提及预付款或定金，请核对并选择「预付款比例」。');
 
   const details = [];
   if (items.length) details.push(`采购物料\n${items.join('\n')}`);
@@ -384,11 +444,12 @@ export function readPurchaseContract(fileName, bytes) {
     const percentages = percentageStyles(entries['xl/styles.xml']);
     const sheets = Object.keys(entries).filter(name => SHEET_XML.test(name)).map(name => sheetRows(entries[name], strings, percentages));
     if (!sheets.length) throw new Error('未找到 Excel 合同工作表。');
-    const contracts = sheets.filter(rows => valuesFor(rows, BUYER).length && valuesFor(rows, SELLER).length);
+    const contracts = sheets.filter(({ rows }) => valuesFor(rows, BUYER).length && valuesFor(rows, SELLER).length);
     if (sheets.length > 1 && contracts.length !== 1) {
       return { fields: {}, notices: ['有多张工作表，无法唯一识别合同。请手工核对并填写。'] };
     }
-    return extractFields(contracts[0] || sheets[0], { includeMaterialRemarks: true });
+    const sheet = contracts[0] || sheets[0];
+    return extractFields(sheet.rows, sheet);
   }
   throw new Error('请选择 .docx 或 .xlsx 合同。');
 }

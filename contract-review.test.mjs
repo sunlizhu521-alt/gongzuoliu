@@ -394,6 +394,7 @@ test('allows draft saving once the required selections, stock workflow, and atta
 
   assert.deepEqual(new Set(await checkDraftReady(page, input)), new Set([
     '我司合同签订主体', '币种', '印章名称', '关联采购备货流程', `附件 ${filename}`,
+    '标题', '客户/供应商', '合同类型', '合计金额',
   ]));
   assert.deepEqual((await fillContractReview(page, input)).manual, []);
   assert.equal(await page.locator('#stock-workflow-link a').innerText(), stockOaTitle);
@@ -683,4 +684,260 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.equal(await filledForm.evaluate(() => window.saveCount), 1);
   assert.equal(await filledForm.evaluate(() => window.submitCount), 1);
   assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { oaUrl });
+});
+
+async function startMockDraftAssistant(t, { transform = html => html } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'oa-draft-test-'));
+  const settings = join(directory, 'settings.json');
+  const context = await browser.newContext();
+  const formUrl = 'http://oa.test/spa/workflow/static4form/index.html#/main/workflow/req?iscreate=1';
+  let formCount = 0;
+  let assistant;
+  t.after(async () => {
+    await context.close();
+    await assistant?.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  await context.route('http://oa.test/**', route => {
+    const url = new URL(route.request().url());
+    const respond = body => route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    if (url.pathname === '/wui/index.html') return respond(`<a href="${formUrl}" target="_blank">合同评审流程</a>`);
+    const stock = stockDetail(url, [stockWorkflow]);
+    if (stock) return respond(stock);
+    const requestId = 31001 + formCount;
+    formCount += 1;
+    return respond(transform(fixture({ title: contractTitle, supplier: '', currencies: ['人民币'], details: '', requestId }), requestId));
+  });
+
+  async function restart() {
+    await assistant?.close();
+    assistant = await serveAssistant(context, settings);
+  }
+  await restart();
+
+  async function api(path, { method = 'GET', body, headers = {} } = {}) {
+    const origin = new URL(assistant.url);
+    const response = await fetch(new URL(path, origin), {
+      method, body, headers: { 'x-workflow-token': origin.hash.slice(1), ...headers },
+    });
+    return { status: response.status, body: await response.json() };
+  }
+  const send = (path, body) => api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const contract = purchaseContractFile({ filename: '测试合同.docx', supplier: '测试供应商', amount: '82.50', terms: '货到付款。' });
+  const importContract = (file = contract) => api('/api/import', {
+    method: 'POST', body: file.buffer, headers: { 'x-file-name': encodeURIComponent(file.name) },
+  });
+  const run = (number, extra = {}) => send('/api/run', {
+    oaUrl, fields: { ...scenarioFields, 合计金额: '82.50', ...(number ? { 关联采购备货流程: number } : {}), ...extra },
+    stockOa: number ? 'yes' : 'no',
+  });
+  async function waitForState(state) {
+    const deadline = Date.now() + 20000;
+    let last;
+    do {
+      last = (await api('/api/state')).body;
+      if (last.state === state) return last;
+      await new Promise(resolve => setTimeout(resolve, 70));
+    } while (Date.now() < deadline);
+    assert.fail(`等待 ${state}，实际状态 ${JSON.stringify(last)}`);
+  }
+  return { context, restart, send, run, importContract, waitForState, formCount: () => formCount };
+}
+
+test('reviews the source title and amount again before resuming a draft save', async t => {
+  const app = await startMockDraftAssistant(t, {
+    transform: html => html.replace('id="amount">', 'id="amount" value="999.99">')
+      .replace('value="合同评审流程-测试账户"', 'value="错误标题"'),
+  });
+  assert.equal((await app.importContract()).status, 200);
+  assert.equal((await app.run()).status, 200);
+  const warning = await app.waitForState('needs-input');
+  assert.match(warning.message, /合计金额/);
+  assert.match(warning.message, /标题/);
+  assert.equal((await app.send('/api/resume')).status, 200);
+  await app.waitForState('needs-input');
+
+  const page = app.context.pages().find(current => current.url().includes('iscreate=1'));
+  assert.equal(await page.evaluate(() => window.saveCount), 0);
+  await page.locator('#amount').fill('82.5');
+  await page.locator('#requestname').fill('测试合同');
+  assert.equal((await app.send('/api/resume')).status, 200);
+  assert.equal((await app.waitForState('saved')).requestId, '31001');
+  assert.equal(await page.evaluate(() => window.saveCount), 1);
+  await verifyNoSubmit(page);
+});
+
+test('corrects a mistyped stock OA number in the original form and saves once', async t => {
+  const app = await startMockDraftAssistant(t);
+  const mistyped = 'MDST-WCBH20991231998';
+  assert.equal((await app.importContract()).status, 200);
+  assert.equal((await app.run(mistyped)).status, 200);
+  const warning = await app.waitForState('needs-input');
+  assert.equal(warning.stockNumber, mistyped);
+  assert.equal((await app.send('/api/revise-stock', { stockOa: 'yes', number: '' })).status, 400);
+  assert.equal((await app.waitForState('needs-input')).stockNumber, mistyped);
+  assert.equal((await app.send('/api/revise-stock', { stockOa: 'yes', number: stockOaNumber })).status, 200);
+  assert.equal((await app.waitForState('saved')).requestId, '31001');
+  assert.equal(app.formCount(), 1);
+  const page = app.context.pages().find(current => current.url().includes('requestid=31001'));
+  assert.equal(await page.locator('#stock-workflow-link a').innerText(), stockOaTitle);
+  assert.equal(await page.evaluate(() => window.saveCount), 1);
+  await verifyNoSubmit(page);
+});
+
+test('requires explicit input for ambiguous payment fields before opening an OA form', async t => {
+  const app = await startMockDraftAssistant(t);
+  for (const [terms, field] of [
+    ['□票到30天 □货到付款', '采购合同账期'],
+    ['预付款比例由双方另行确定。', '预付款比例'],
+  ]) {
+    const contract = purchaseContractFile({ filename: '待核对合同.docx', supplier: '测试供应商', amount: '82.50', terms });
+    const imported = await app.importContract(contract);
+    assert.equal(imported.body.fields[field], '');
+    const blocked = await app.run();
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.body.error, new RegExp(field));
+    assert.equal(app.formCount(), 0);
+    await app.waitForState('idle');
+  }
+});
+
+test('does not open a second form after a lost OA save acknowledgment even after restart', async t => {
+  const app = await startMockDraftAssistant(t, {
+    transform: (html, requestId) => html.replace(
+      `window.location.hash = '/main/workflow/req?requestid=${requestId}';`,
+      `void window.recordDraft(${requestId}); ${requestId === 31001 ? 'window.close();' :
+        `window.location.hash = '/main/workflow/req?requestid=${requestId}';`}`,
+    ),
+  });
+  const saved = [];
+  await app.context.exposeBinding('recordDraft', (_, id) => saved.push(id));
+  assert.equal((await app.importContract()).status, 200);
+  assert.equal((await app.run()).status, 200);
+  await app.waitForState('save-uncertain');
+  assert.deepEqual(saved, [31001]);
+
+  await app.restart();
+  assert.equal((await app.importContract()).status, 200);
+  const repeated = await app.run();
+  assert.equal(repeated.body.state, 'save-uncertain');
+  assert.equal(app.formCount(), 1);
+  assert.deepEqual(saved, [31001]);
+
+  const next = purchaseContractFile({ filename: '其他合同.docx', supplier: '测试供应商', amount: '82.50', terms: '验收后付款。' });
+  assert.equal((await app.importContract(next)).status, 200);
+  assert.equal((await app.run()).status, 200);
+  assert.equal((await app.waitForState('saved')).requestId, '31002');
+  assert.deepEqual(saved, [31001, 31002]);
+  assert.equal((await app.importContract(next)).status, 200);
+  const acknowledged = await app.run();
+  assert.equal(acknowledged.body.requestId, '31002');
+  assert.equal(acknowledged.body.state, 'saved');
+  assert.equal(app.formCount(), 2);
+  const nextForm = app.context.pages().find(current => current.url().includes('requestid=31002'));
+  await verifyNoSubmit(nextForm);
+});
+
+async function openWizardFixture(t, api) {
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const origin = 'http://assistant.test';
+  const pages = {
+    '/': await readFile(new URL('./assistant.html', import.meta.url)),
+    '/assistant.js': await readFile(new URL('./assistant.js', import.meta.url)),
+  };
+  await context.route(`${origin}/**`, async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (pages[path]) {
+      return route.fulfill({ body: pages[path], contentType: path === '/' ? 'text/html; charset=utf-8' : 'text/javascript' });
+    }
+    return route.fulfill({ json: await api(path, request) });
+  });
+  const page = await context.newPage();
+  await page.goto(`${origin}/#test-session`);
+  return page;
+}
+
+test('corrects the stock number in place and preserves edits during status polling', async t => {
+  const original = 'MDST-WCBH20991231000';
+  const correction = 'MDST-WCBH20991231002';
+  const actions = [];
+  let current = { state: 'needs-input', stockOa: 'yes', stockNumber: original, message: 'OA 未查到备货号' };
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/revise-stock') {
+      actions.push(request.postDataJSON());
+      current = { state: 'saved', requestId: '98765' };
+    }
+    return current;
+  });
+  const number = wizard.locator('#revision-stock-number');
+  await number.waitFor();
+  assert.equal(await number.inputValue(), original);
+  assert.equal(await wizard.locator('#contract-file').isDisabled(), true);
+  await number.fill(correction);
+  await wizard.waitForResponse(response => new URL(response.url()).pathname === '/api/state');
+  assert.equal(await number.inputValue(), correction);
+  await wizard.getByRole('button', { name: '更正备货并复查' }).click();
+  await wizard.getByText('草稿记录 ID 98765').waitFor();
+  assert.deepEqual(actions, [{ stockOa: 'yes', number: correction }]);
+  assert.equal(await wizard.locator('#stock-revision').isVisible(), false);
+});
+
+test('allows a different contract after uncertain save and requires an explicitly ambiguous payment term', async t => {
+  const wizard = await openWizardFixture(t, (path) => {
+    if (path === '/api/import') {
+      return { fields: { ...scenarioFields, 采购合同账期: '', 预付款比例: '' }, notices: ['请确认付款条款。'] };
+    }
+    return { state: 'save-uncertain', oaUrl, message: '保存结果待确认。' };
+  });
+  const next = wizard.getByRole('button', { name: '处理其他合同' });
+  await next.waitFor();
+  assert.equal(await wizard.getByRole('button', { name: '填表并保存' }).isVisible(), false);
+  assert.equal(await wizard.getByRole('button', { name: '复查并保存' }).isVisible(), false);
+  assert.equal(await wizard.locator('#contract-file').isVisible(), false);
+
+  const waitingForFile = wizard.waitForEvent('filechooser');
+  await next.click();
+  await (await waitingForFile).setFiles(purchaseContractFile({ filename: '另一份模拟合同.docx', supplier: '测试供应商', amount: '0.00', terms: '' }));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  assert.equal(await wizard.locator('#contract-file').isVisible(), true);
+  assert.equal(await wizard.locator('#payment').getAttribute('required'), '');
+  assert.equal(await wizard.locator('#payment').inputValue(), '');
+  assert.equal(await wizard.locator('#advance').inputValue(), '');
+});
+
+test('ignores a late status reply from the previous contract after importing another', async t => {
+  const previous = { state: 'needs-input', stockOa: 'yes', stockNumber: stockOaNumber, oaUrl };
+  let polls = 0;
+  let notifyPoll;
+  let releasePoll;
+  const pollStarted = new Promise(resolve => { notifyPoll = resolve; });
+  const latePoll = new Promise(resolve => { releasePoll = resolve; });
+  const wizard = await openWizardFixture(t, async path => {
+    if (path === '/api/revise-stock') return { state: 'saved', requestId: '98765' };
+    if (path === '/api/import') return { fields: { ...scenarioFields, 合计金额: '88.00' } };
+    if (polls++ > 0) {
+      notifyPoll();
+      await latePoll;
+    }
+    return previous;
+  });
+  await wizard.locator('#revision-stock-number').waitFor();
+  await pollStarted;
+  await wizard.getByRole('button', { name: '更正备货并复查' }).click();
+  await wizard.getByText('草稿记录 ID 98765').waitFor();
+  await wizard.locator('#contract-file').setInputFiles(purchaseContractFile({
+    filename: '下一份测试合同.docx', supplier: '测试供应商', amount: '88.00', terms: '',
+  }));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  const lateResponse = wizard.waitForResponse(response => new URL(response.url()).pathname === '/api/state');
+  releasePoll();
+  await (await lateResponse).finished();
+  await wizard.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await wizard.locator('#stock-revision').isVisible(), false);
+  assert.equal(await wizard.locator('#request-id').isVisible(), false);
+  assert.equal(await wizard.locator('#amount').inputValue(), '88.00');
+  assert.equal(await wizard.locator('#amount').isEnabled(), true);
 });

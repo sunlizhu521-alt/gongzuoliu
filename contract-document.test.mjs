@@ -17,7 +17,7 @@ function wordContract(paragraphs, rows = []) {
   return zipSync({ 'word/document.xml': strToU8(xml) });
 }
 
-function excelContract(rows) {
+function excelContract(rows, merges = []) {
   const body = rows.map((row, rowIndex) => {
     const index = rowIndex + 1;
     return '<row r="' + index + '">' + row.map((value, column) => {
@@ -25,7 +25,10 @@ function excelContract(rows) {
       return '<c r="' + address + '" t="inlineStr"><is><t>' + value + '</t></is></c>';
     }).join('') + '</row>';
   }).join('');
-  return zipSync({ 'xl/worksheets/sheet1.xml': strToU8('<worksheet><sheetData>' + body + '</sheetData></worksheet>') });
+  const mergeCells = merges.length
+    ? '<mergeCells>' + merges.map(ref => '<mergeCell ref="' + ref + '"/>').join('') + '</mergeCells>'
+    : '';
+  return zipSync({ 'xl/worksheets/sheet1.xml': strToU8('<worksheet><sheetData>' + body + '</sheetData>' + mergeCells + '</worksheet>') });
 }
 
 test('识别 Word 中明确关联的备货 OA，保留前导零并合并重复引用', () => {
@@ -94,6 +97,45 @@ test('出现不同备货 OA 时提示选填，覆盖同一单元格及 Excel 连
   }
 });
 
+test('使用「和」「与」「以及」列出的备货号均参与冲突核对', () => {
+  for (const separator of [' 和 ', '与', '以及']) {
+    const value = stockOa + separator + anotherStockOa;
+    const doc = wordContract(['备货 OA 编号：' + value]);
+    const excel = excelContract([['备货 OA 编号', value]]);
+    for (const [name, file] of [['示例合同.docx', doc], ['示例合同.xlsx', excel]]) {
+      const { fields, notices } = readPurchaseContract(name, file);
+      assert.equal(fields[field], undefined);
+      assert.ok(notices.some(notice => notice.includes('多个备货 OA')));
+    }
+  }
+});
+
+test('备货备注明确提到历史或作废编号时不自动关联', () => {
+  const doc = excelContract([
+    ['序号', '物料名称', '数量', '备注'],
+    ['1', '例品甲', '1', '历史编号 ' + stockOa + ' 已作废，勿关联'],
+    ['2', '例品乙', '1', anotherStockOa],
+  ]);
+  const { fields, notices } = readPurchaseContract('示例合同.xlsx', doc);
+  assert.equal(fields[field], undefined);
+  assert.ok(notices.some(notice => notice.includes('历史或作废')));
+});
+
+test('合并物料行仍读取后续行的备注，合计行不参与关联', () => {
+  const build = continuation => excelContract([
+    ['序号', '物料名称', '数量', '备注'],
+    ['1', '例品甲', '2', stockOa],
+    ['', '', '', continuation],
+    ['2', '例品乙', '1', stockOa],
+    ['合计', '', '3', partsStockOa],
+  ], ['A2:A3', 'B2:B3']);
+  const { fields, notices } = readPurchaseContract('示例合同.xlsx', build(anotherStockOa));
+  assert.equal(fields[field], undefined);
+  assert.ok(notices.some(notice => notice.includes('多个备货 OA')));
+  assert.match(fields.合同详情, /例品甲 2\n例品乙 1/);
+  assert.equal(readPurchaseContract('示例合同.xlsx', build(stockOa)).fields[field], stockOa);
+});
+
 test('忽略缺少备货语境的 ID、其他 OA、金额及不完整编号', () => {
   const doc = wordContract([
     '合同编号：' + stockOa,
@@ -107,4 +149,43 @@ test('忽略缺少备货语境的 ID、其他 OA、金额及不完整编号', ()
   const { fields, notices } = readPurchaseContract('示例合同.docx', doc);
   assert.equal(fields[field], undefined);
   assert.ok(notices.every(notice => !notice.includes('多个备货 OA')));
+});
+
+test('付款方式中未勾选、否定的票到天数不参与预填', () => {
+  for (const terms of ['□票到30天 ☑货到付款', '双方确认不采用票到30天，改为货到付款。']) {
+    const { fields } = readPurchaseContract('示例合同.docx', wordContract(['付款方式：' + terms]));
+    assert.notEqual(fields.采购合同账期, '有账期');
+    assert.equal(fields.有账期, undefined);
+    assert.ok(fields.合同详情.includes(terms));
+  }
+
+  const { fields } = readPurchaseContract('示例合同.docx', wordContract(['付款方式：□票到30天 ☑票到60天']));
+  assert.equal(fields.采购合同账期, '有账期');
+  assert.equal(fields.有账期, '票到60天');
+});
+
+test('付款无可确认选项时留空待核对，不误取未勾选的账期', () => {
+  const terms = '□票到30天 □货到付款';
+  const { fields, notices } = readPurchaseContract('示例合同.docx', wordContract(['付款方式：' + terms]));
+  assert.equal(fields.采购合同账期, '');
+  assert.equal(fields.有账期, undefined);
+  assert.ok(notices.some(notice => notice.includes('采购合同账期')));
+  const fallback = readPurchaseContract('示例合同.docx', wordContract(['付款方式：□预付款30% □先款后货']));
+  assert.equal(fallback.fields.预付款比例, '');
+  for (const choices of ['☑先款后货 ☑货到付款', '☑票到30天 ☑货到付款']) {
+    const conflicting = readPurchaseContract('示例合同.docx', wordContract(['付款方式：' + choices]));
+    assert.equal(conflicting.fields.采购合同账期, '');
+    assert.equal(conflicting.fields.有账期, undefined);
+    assert.equal(conflicting.fields.预付款比例, '');
+  }
+});
+
+test('明确先付款后发货可识别，否定的预付款比例不视为约定', () => {
+  const read = terms => readPurchaseContract('示例合同.docx', wordContract(['付款方式：' + terms])).fields;
+  const advance = read('甲方全额付款后，乙方发货。');
+  assert.equal(advance.采购合同账期, '无账期');
+  assert.equal(advance.预付款比例, '预付款100%（款到发货）');
+  assert.equal(read('不预付30%，货到付款。').预付款比例, '预付款0%（货到付款）');
+  assert.equal(read('不预付30%，预付比例另议。').预付款比例, '');
+  assert.equal(read('双方验收并收到发票后 30 个工作日内支付全部货款。').有账期, '票到30天');
 });

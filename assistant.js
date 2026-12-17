@@ -5,12 +5,20 @@ const source = document.querySelector('#source');
 const fieldset = document.querySelector('#review-fields');
 const oaUrl = document.querySelector('#oa-url');
 const fileInput = document.querySelector('#contract-file');
+const fileField = document.querySelector('#contract-file-field');
 const company = document.querySelector('#company');
 const stamp = document.querySelector('#stamp');
 const stockOaStatus = document.querySelector('#stock-oa-status');
 const stockOaNumber = document.querySelector('#stock-oa-number');
 const stockOaNumberField = document.querySelector('#stock-oa-number-field');
+const stockRevision = document.querySelector('#stock-revision');
+const revisionFields = stockRevision.querySelector('fieldset');
+const reviseStock = stockRevision.querySelector('button');
+const revisionStatus = document.querySelector('#revision-stock-status');
+const revisionNumber = document.querySelector('#revision-stock-number');
+const revisionNumberField = document.querySelector('#revision-stock-number-field');
 const payment = document.querySelector('#payment');
+const paymentRequired = document.querySelector('#payment-required');
 const terms = document.querySelector('#terms');
 const termsField = document.querySelector('#terms-field');
 const importStatus = document.querySelector('#import-status');
@@ -24,12 +32,13 @@ const nextContract = document.querySelector('#next-contract');
 const token = location.hash.slice(1);
 const fields = [...fieldset.elements].filter(field => field.name);
 const ongoingStates = new Set(['running', 'needs-input']);
-const states = new Set(['idle', ...ongoingStates, 'saved', 'error']);
+const states = new Set(['idle', ...ongoingStates, 'saved', 'save-uncertain', 'error']);
 const defaultMessage = {
   idle: '选择合同并核对资料后，点击「填表并保存」。',
   running: '正在处理，请查看 OA 窗口。',
   'needs-input': '请在 OA 窗口补齐资料，再点击「复查并保存」。',
   saved: '草稿已保存，请在 OA 复核后提交。',
+  'save-uncertain': '保存结果待确认，请到 OA 草稿列表核对。可继续处理其他合同。',
   error: '操作未完成，请查看 OA 窗口。',
 };
 let state = 'idle';
@@ -38,6 +47,8 @@ let busy = false;
 let hasFile = false;
 let suggestedStamp = '';
 let pollTimer;
+let actionVersion = 0;
+let activeStock;
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers);
@@ -52,14 +63,22 @@ async function api(path, options = {}) {
 
 function syncControls() {
   const inProgress = ongoingStates.has(state);
+  const uncertain = state === 'save-uncertain';
+  const needsInput = state === 'needs-input';
   source.disabled = !connected || busy || inProgress;
+  fileField.hidden = uncertain;
+  oaUrl.disabled = uncertain;
   fieldset.disabled = !connected || !hasFile || busy || inProgress || state !== 'idle';
   run.disabled = fieldset.disabled;
-  run.hidden = state === 'needs-input' || state === 'saved';
-  resume.hidden = state !== 'needs-input';
+  run.hidden = needsInput || uncertain || state === 'saved';
+  resume.hidden = !needsInput;
   resume.disabled = busy;
-  nextContract.hidden = state !== 'saved';
+  nextContract.hidden = !uncertain && state !== 'saved';
   nextContract.disabled = !connected || busy;
+  nextContract.textContent = uncertain ? '处理其他合同' : '继续处理下一份';
+  stockRevision.hidden = !needsInput;
+  revisionFields.disabled = busy || !needsInput;
+  reviseStock.disabled = revisionFields.disabled;
 }
 
 function showMessage(message, mode = state) {
@@ -72,7 +91,18 @@ function showState(data) {
   connected = true;
   state = data.state;
   if (!oaUrl.value && data.oaUrl) oaUrl.value = data.oaUrl;
-  if (state === 'saved' || state === 'error') hasFile = false;
+  if (state === 'saved' || state === 'save-uncertain' || state === 'error') hasFile = false;
+  if (ongoingStates.has(state)) {
+    const stock = JSON.stringify([data.stockOa, data.stockNumber]);
+    if (stock !== activeStock) {
+      activeStock = stock;
+      revisionStatus.value = data.stockOa === 'yes' || data.stockOa === 'no' ? data.stockOa : '';
+      revisionNumber.value = data.stockNumber || '';
+      syncStockNumber(revisionStatus, revisionNumber, revisionNumberField);
+    }
+  } else {
+    activeStock = undefined;
+  }
   const message = data.message || defaultMessage[state];
   showMessage(state === 'saved' ? `${message}回到此页可继续处理下一份。` : message);
   requestId.textContent = data.requestId ? `草稿记录 ID ${data.requestId}` : '';
@@ -83,16 +113,26 @@ function showState(data) {
 
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (ongoingStates.has(state)) pollTimer = setTimeout(readState, 1200);
+  if (!busy && ongoingStates.has(state)) pollTimer = setTimeout(readState, 1200);
 }
 
 async function readState() {
+  const version = actionVersion;
   try {
-    showState(await api('/api/state'));
+    const data = await api('/api/state');
+    if (version === actionVersion) showState(data);
   } catch (error) {
+    if (version !== actionVersion) return;
     showMessage(error.message, 'error');
     schedulePoll();
   }
+}
+
+function setBusy(isBusy) {
+  busy = isBusy;
+  if (busy) actionVersion += 1;
+  syncControls();
+  schedulePoll();
 }
 
 function syncTerms() {
@@ -103,11 +143,11 @@ function syncTerms() {
   if (!show) terms.value = '';
 }
 
-function syncStockOa() {
-  const hasStockOa = stockOaStatus.value === 'yes';
-  stockOaNumberField.hidden = !hasStockOa;
-  stockOaNumber.disabled = !hasStockOa;
-  stockOaNumber.required = hasStockOa;
+function syncStockNumber(selection, number, field) {
+  const hasStockOa = selection.value === 'yes';
+  field.hidden = !hasStockOa;
+  number.disabled = !hasStockOa;
+  number.required = hasStockOa;
 }
 
 function updateStamp() {
@@ -139,9 +179,11 @@ function fillImported(data) {
   }
   suggestedStamp = '';
   updateStamp();
+  payment.required = data.fields?.[payment.name] === '';
+  paymentRequired.hidden = !payment.required;
   syncTerms();
   stockOaStatus.value = stockOaNumber.value.trim() ? 'yes' : '';
-  syncStockOa();
+  syncStockNumber(stockOaStatus, stockOaNumber, stockOaNumberField);
   showImport('文件已读取，请核对识别结果和带星号的字段。', notices);
 }
 
@@ -149,8 +191,7 @@ fileInput.addEventListener('change', async () => {
   const file = fileInput.files[0];
   hasFile = false;
   if (!file) { syncControls(); return; }
-  busy = true;
-  syncControls();
+  setBusy(true);
   showImport('正在读取合同…');
   try {
     const data = await api('/api/import', {
@@ -161,6 +202,7 @@ fileInput.addEventListener('change', async () => {
     fillImported(data);
     hasFile = true;
     state = 'idle';
+    activeStock = undefined;
     requestId.textContent = '';
     requestId.hidden = true;
     showMessage(defaultMessage.idle);
@@ -168,21 +210,18 @@ fileInput.addEventListener('change', async () => {
     fileInput.value = '';
     showImport('', [error.message]);
   } finally {
-    busy = false;
-    syncControls();
+    setBusy(false);
   }
 });
 
 async function sendAction(path, options) {
-  busy = true;
-  syncControls();
+  setBusy(true);
   try {
     showState(await api(path, { method: 'POST', ...options }));
   } catch (error) {
     showMessage(error.message, 'error');
   } finally {
-    busy = false;
-    syncControls();
+    setBusy(false);
   }
 }
 
@@ -199,15 +238,27 @@ form.addEventListener('submit', event => {
 resume.addEventListener('click', () => {
   if (!busy && state === 'needs-input') void sendAction('/api/resume');
 });
+stockRevision.addEventListener('submit', event => {
+  event.preventDefault();
+  if (busy || state !== 'needs-input' || !stockRevision.reportValidity()) return;
+  void sendAction('/api/revise-stock', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      stockOa: revisionStatus.value,
+      number: revisionStatus.value === 'yes' ? revisionNumber.value.trim() : '',
+    }),
+  });
+});
 nextContract.addEventListener('click', () => {
-  if (nextContract.disabled || state !== 'saved') return;
+  if (nextContract.disabled || nextContract.hidden) return;
   fileInput.value = '';
   fileInput.click();
 });
 company.addEventListener('input', updateStamp);
-stockOaStatus.addEventListener('change', syncStockOa);
+stockOaStatus.addEventListener('change', () => syncStockNumber(stockOaStatus, stockOaNumber, stockOaNumberField));
+revisionStatus.addEventListener('change', () => syncStockNumber(revisionStatus, revisionNumber, revisionNumberField));
 payment.addEventListener('change', syncTerms);
 syncTerms();
-syncStockOa();
+syncStockNumber(stockOaStatus, stockOaNumber, stockOaNumberField);
 if (token) void readState();
 else showMessage('请从工作流启动入口打开这个页面。', 'error');

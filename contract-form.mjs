@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import { REQUIRED_FIELDS, stockOaNumber } from './contract-input.mjs';
+import { DraftNotAttemptedError } from './draft-receipts.mjs';
 
 const TEXT_FIELDS = ['标题', '客户/供应商', '合计金额', '合同详情'];
 const LOOKUP_FIELDS = ['我司合同签订主体', '办公地点', '币种', '印章名称', '关联采购备货流程', '相关流程'];
@@ -49,13 +50,28 @@ function moneyKey(value) {
   return `${whole.replace(/^0+(?=\d)/, '')}.${cents.padEnd(2, '0')}`;
 }
 
+function textInput(cell) {
+  return visible(cell.locator('input:not([type]), input[type="text"], textarea'));
+}
+
+function textMatches(name, current, expected) {
+  if (name === '合计金额') return moneyKey(current) === moneyKey(expected);
+  if (name === '合同详情') return current.replace(/\r\n?/g, '\n') === expected.replace(/\r\n?/g, '\n');
+  return current === expected;
+}
+
+function dropdownSelection(cell) {
+  return cell.getByRole('combobox').locator('.ant-select-selection-selected-value');
+}
+
+async function lookupSelection(cell) {
+  return (await cell.locator('a:visible').allTextContents()).map(text => text.trim()).filter(Boolean);
+}
+
 async function setText(page, cell, name, value) {
-  const input = visible(cell.locator('input:not([type]), input[type="text"], textarea'));
+  const input = textInput(cell);
   const current = (await input.inputValue({ timeout: TIMEOUT })).trim();
-  const equal = name === '合计金额'
-    ? (left, right) => moneyKey(left) === moneyKey(right)
-    : (left, right) => left === right;
-  if (equal(current, value)) return;
+  if (textMatches(name, current, value)) return;
 
   const applicants = name === '标题' ? await fieldCell(page, '申请人').locator('a:visible').allTextContents() : [];
   const isDefaultTitle = applicants.length === 1 && current === `合同评审流程-${applicants[0].trim()}`;
@@ -71,14 +87,14 @@ async function setText(page, cell, name, value) {
     await input.fill(value, { timeout: TIMEOUT });
     await input.blur({ timeout: TIMEOUT });
   }
-  if (!equal((await input.inputValue({ timeout: TIMEOUT })).trim(), value)) {
+  if (!textMatches(name, (await input.inputValue({ timeout: TIMEOUT })).trim(), value)) {
     throw new Error('OA 显示值与申请资料不一致，请核对');
   }
 }
 
 async function setDropdown(page, cell, value) {
   const select = cell.getByRole('combobox');
-  const selected = select.locator('.ant-select-selection-selected-value');
+  const selected = dropdownSelection(cell);
   const current = (await selected.allTextContents()).join('').trim();
   if (current === value) return;
   if (current) throw new Error('已有其他选项，原值已保留');
@@ -99,7 +115,7 @@ async function setDropdown(page, cell, value) {
 
 async function setLookup(page, cell, value) {
   const chosen = cell.locator('a:visible');
-  const current = (await chosen.allTextContents()).map(text => text.trim()).filter(Boolean);
+  const current = await lookupSelection(cell);
   if (current.length === 1 && current[0] === value) return;
   if (current.length) throw new Error('已有其他选项，原值已保留');
 
@@ -287,26 +303,31 @@ export async function uploadContractAttachments(page, { oaUrl, attachments }) {
   return manual;
 }
 
+async function matchesReviewField(cell, name, expected) {
+  if (!expected || await cell.count() !== 1) return false;
+  if (TEXT_FIELDS.includes(name)) {
+    const input = textInput(cell);
+    return await input.count() === 1 &&
+      textMatches(name, (await input.inputValue({ timeout: TIMEOUT })).trim(), expected);
+  }
+  const selected = LOOKUP_FIELDS.includes(name)
+    ? await lookupSelection(cell)
+    : (await visible(dropdownSelection(cell)).allTextContents()).map(text => text.trim());
+  return selected.length === 1 && selected[0] === expected;
+}
+
 export async function checkDraftReady(page, { oaUrl, fields, attachments, stockOa }, { verifyManualStock = false } = {}) {
   await assertContractPage(page, oaUrl);
   const missing = [];
-  for (const name of REQUIRED_FIELDS) {
-    if (await visible(fieldCell(page, name).locator('a').filter({ hasText: exactText(fields[name]) })).count() !== 1) {
-      missing.push(name);
-    }
-  }
-  for (const name of ['采购合同账期', '有账期', '预付款比例', '是否是内部交易合同']) {
-    const cell = fieldCell(page, name);
-    if (fields[name] && await cell.count() === 1 &&
-        await visible(cell.locator('.ant-select-selection-selected-value')
-          .filter({ hasText: exactText(fields[name]) })).count() !== 1) {
-      missing.push(name);
-    }
+  const expected = FIELD_ORDER.filter(name => name !== STOCK_FIELD && (fields[name] || REQUIRED_FIELDS.includes(name)));
+  for (const name of expected) {
+    if (!await matchesReviewField(fieldCell(page, name), name, fields[name])) missing.push(name);
   }
   const stock = fields[STOCK_FIELD];
   if (stock || stockOa === 'no') {
     const cell = fieldCell(page, STOCK_FIELD);
-    const selected = await cell.count() === 1 ? await stockSelection(cell) : null;
+    const count = await cell.count();
+    const selected = count === 1 ? await stockSelection(cell) : null;
     if (stock) {
       const number = stockOaNumber(stock);
       if (verifyManualStock && number && selected?.links.length === 1 && !matchesStock(page, selected, number)) {
@@ -315,7 +336,7 @@ export async function checkDraftReady(page, { oaUrl, fields, attachments, stockO
       const ok = selected && (number ? matchesStock(page, selected, number) :
         selected.links.length === 1 && selected.links[0][0] === stock);
       if (!ok) missing.push(STOCK_FIELD);
-    } else if (selected?.links.length || selected?.values.some(Boolean)) {
+    } else if (count > 1 || selected?.links.length || selected?.values.length) {
       missing.push('核对已有的采购备货关联');
     }
   }
@@ -325,7 +346,12 @@ export async function checkDraftReady(page, { oaUrl, fields, attachments, stockO
     const controls = [...cell.querySelectorAll('input:not([type="button"]), textarea, select')];
     const markedRequired = /(^|\s)\*(\s|$)/.test(cell.innerText) ||
       cell.querySelector('[required], [aria-required="true"]');
-    const hasValue = controls.some(control => control.type !== 'file' && control.value.trim()) ||
+    const hasValue = controls.some(control => {
+      if (control.type === 'checkbox' || control.type === 'radio') return control.checked;
+      if (control.type === 'file') return false;
+      const value = control.value.trim();
+      return value && (control.type !== 'hidden' || !/^(?:0|null|\[\])$/u.test(value));
+    }) ||
       [...cell.querySelectorAll('a, .ant-select-selection-selected-value')].some(option =>
         option.getClientRects().length > 0 && option.innerText.trim());
     return markedRequired && !hasValue ? [label.innerText.trim()] : [];
@@ -346,6 +372,7 @@ function draftRequestId(candidate, origin) {
 }
 
 export async function saveContractReview(page, oaUrl) {
+  let clickAttempted = false;
   try {
     const origin = new URL(oaUrl).origin;
     const newFormUrl = page.url();
@@ -353,6 +380,7 @@ export async function saveContractReview(page, oaUrl) {
     const saveButton = visible(page.getByRole('button', { name: /^保\s*存$/ }));
     if (await saveButton.count() !== 1 || page.url() !== newFormUrl) throw new Error('草稿表单页面已变更');
 
+    clickAttempted = true;
     await saveButton.click({ timeout: TIMEOUT });
     await page.waitForURL(url => Boolean(draftRequestId(url, origin)), { timeout: 10000, waitUntil: 'commit' });
     const id = draftRequestId(page.url(), origin);
@@ -361,6 +389,7 @@ export async function saveContractReview(page, oaUrl) {
     if (!id || draftRequestId(page.url(), origin) !== id) throw new Error('草稿页面已变更');
     return id;
   } catch (error) {
+    if (!clickAttempted) throw new DraftNotAttemptedError(error);
     throw new Error('保存未获确认。请先到 OA 检查草稿是否已生成，再决定是否重试。', { cause: error });
   }
 }

@@ -81,13 +81,16 @@
     .actions { display: flex; align-items: center; gap: 14px; }
     .actions > div { flex: 1; }
     #workflow-status { line-height: 1.55; font-size: .9rem; overflow-wrap: anywhere; }
-    .actions[data-state="error"] { border-color: #d8a086; }
-    .actions[data-state="error"] #workflow-status, #import-notices { color: #8b411e; }
+    .actions:is([data-state="error"], [data-state="save-uncertain"]) { border-color: #d8a086; }
+    .actions:is([data-state="error"], [data-state="save-uncertain"]) #workflow-status, #import-notices { color: #8b411e; }
     .actions[data-state="saved"] { border-color: #83b1a3; }
     .actions[data-state="saved"] #workflow-status { color: #07534b; }
     #request-id { margin-top: 5px; font-size: .87rem; font-weight: 650; }
     #import-status { margin-top: 9px; }
     #import-notices { margin: 8px 0 0; padding-left: 1.15rem; font-size: .88rem; line-height: 1.5; }
+    #stock-revision { margin-top: 14px; }
+    #stock-revision h2 { margin-bottom: 0; }
+    #stock-revision button { justify-self: start; }
     @media (max-width: 750px) {
       main { padding: 24px 16px; }
       .field { grid-column: span 3; }
@@ -115,7 +118,7 @@
             <label for="oa-url">OA 地址 <span aria-hidden="true">*</span></label>
             <input id="oa-url" type="url" required placeholder="https://oa.example.com" autocomplete="off" spellcheck="false">
           </div>
-          <div class="field half">
+          <div id="contract-file-field" class="field half">
             <label for="contract-file">选择合同 <span aria-hidden="true">*</span></label>
             <input id="contract-file" type="file" accept=".docx,.xlsx" aria-describedby="file-help import-status" required>
             <p id="file-help" class="hint">每次一份 Word（.docx）或 Excel（.xlsx）合同。</p>
@@ -189,7 +192,7 @@
             </select>
           </div>
           <div class="field">
-            <label for="payment">采购合同账期</label>
+            <label for="payment">采购合同账期 <span id="payment-required" aria-hidden="true" hidden>*</span></label>
             <select id="payment" name="采购合同账期">
               <option value="">请选择</option>
               <option>有账期</option>
@@ -243,6 +246,24 @@
         <button id="resume" type="button" hidden>复查并保存</button>
         <button id="next-contract" type="button" aria-describedby="workflow-status" hidden>继续处理下一份</button>
       </div>
+    </form>
+    <form id="stock-revision" class="panel" aria-labelledby="stock-revision-heading" hidden>
+      <h2 id="stock-revision-heading">更正备货关联</h2>
+      <fieldset class="grid" disabled>
+        <div class="field half">
+          <label for="revision-stock-status">是否有备货 OA <span aria-hidden="true">*</span></label>
+          <select id="revision-stock-status" required>
+            <option value="">请选择</option>
+            <option value="yes">有</option>
+            <option value="no">无</option>
+          </select>
+        </div>
+        <div id="revision-stock-number-field" class="field half" hidden>
+          <label for="revision-stock-number">备货 OA 编号 <span aria-hidden="true">*</span></label>
+          <input id="revision-stock-number" pattern=".*\S.*" autocomplete="off" disabled>
+        </div>
+      </fieldset>
+      <button type="submit">更正备货并复查</button>
     </form>
   </main>
 </body>

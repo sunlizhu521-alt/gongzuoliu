@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 APP_FILES = (
     'README.md', 'assistant.html', 'assistant.js', 'contract-assistant.mjs',
     'contract-document.mjs', 'contract-form.mjs', 'contract-input.mjs',
-    'contract-review.mjs', 'contract.example.json', 'oa-browser.mjs',
+    'contract-review.mjs', 'contract.example.json', 'draft-receipts.mjs', 'oa-browser.mjs',
     'package.json', 'package-lock.json',
 )
 PROGRAM = '程序文件'

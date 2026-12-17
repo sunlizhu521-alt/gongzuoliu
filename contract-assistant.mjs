@@ -8,9 +8,27 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
 import { stockOaNumber, validateContractInput } from './contract-input.mjs';
+import { draftReceipts, DraftSaveUncertainError } from './draft-receipts.mjs';
 import { launchOaBrowser } from './oa-browser.mjs';
 
 const source = dirname(fileURLToPath(import.meta.url));
+const STOCK_FIELD = '关联采购备货流程';
+const PAYMENT_FIELDS = ['采购合同账期', '预付款比例'];
+
+function setStockChoice(input, status, value) {
+  if (value != null && typeof value !== 'string') throw new Error('请填写完整的备货 OA 号。');
+  if (status === 'yes') {
+    const number = stockOaNumber(value);
+    if (!number) throw new Error('请填写完整的备货 OA 号。');
+    input.fields[STOCK_FIELD] = number;
+  } else if (status === 'no' && !value?.trim()) {
+    delete input.fields[STOCK_FIELD];
+  } else {
+    throw new Error('请确认这份合同是否有备货 OA 号。');
+  }
+  input.stockOa = status;
+}
+
 async function readBody(request, limit) {
   const limitMessage = limit === MAX_CONTRACT_BYTES ? '合同文件最大支持 24 MiB。' : '申请资料超过大小上限。';
   if (Number(request.headers['content-length']) > limit) throw new Error(limitMessage);
@@ -81,32 +99,45 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   ].map(async ([route, name, type]) => [route, { body: await readFile(join(source, name)), type }])));
   const token = randomBytes(24).toString('base64url');
   const workDirectory = await mkdtemp(join(tmpdir(), 'oa-contract-assistant-'));
+  const receipts = draftReceipts(join(dirname(settingsPath), 'draft-receipts'));
   const preferences = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
   let status = { oaUrl: typeof preferences?.oaUrl === 'string' ? preferences.oaUrl : '', state: 'idle', message: '' };
   let form;
   let input;
   let attachment;
+  let paymentReview = [];
   let importing = false;
   let origin;
 
   function setStatus(state, message, extra = {}) {
-    status = { oaUrl: status.oaUrl, state, message, ...extra };
+    const stock = input?.stockOa && (state === 'needs-input' || state === 'running')
+      ? { stockOa: input.stockOa, stockNumber: input.fields[STOCK_FIELD] ?? '' } : {};
+    status = { oaUrl: status.oaUrl, state, message, ...stock, ...extra };
+  }
+
+  async function showReceipt({ requestId, uncertain, existing }) {
+    if (uncertain) {
+      setStatus('save-uncertain', new DraftSaveUncertainError().message);
+      return;
+    }
+    const completedAttachment = attachment;
+    attachment = undefined;
+    const message = existing ? `这份合同已有草稿记录 ${requestId}。请在 OA 复核。`
+      : `草稿 ${requestId} 已保存。请在 OA 复核后提交。`;
+    setStatus('saved', message, { requestId });
+    if (completedAttachment) await rm(dirname(completedAttachment), { recursive: true, force: true }).catch(() => {});
   }
 
   async function saveWhenReady(warnings = [], options) {
     const missing = await checkDraftReady(form, input, options);
     if (missing.length || warnings.length) {
-      const message = [...warnings, ...(missing.length ? [`请在 OA 补齐 ${missing.join('、')}`] : [])].join('。');
+      const message = [...warnings, ...(missing.length ? [`请在 OA 核对并修正 ${missing.join('、')}`] : [])].join('。');
       setStatus('needs-input', message);
       await form.bringToFront();
       return;
     }
 
-    const requestId = await saveContractReview(form, input.oaUrl);
-    const completedAttachment = attachment;
-    attachment = undefined;
-    setStatus('saved', `草稿 ${requestId} 已保存。请在 OA 复核后提交。`, { requestId });
-    if (completedAttachment) await rm(dirname(completedAttachment), { recursive: true, force: true }).catch(() => {});
+    await showReceipt(await receipts.save(input, () => saveContractReview(form, input.oaUrl)));
   }
 
   async function run() {
@@ -119,6 +150,10 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   }
 
   function fail(error) {
+    if (error instanceof DraftSaveUncertainError) {
+      setStatus('save-uncertain', error.message);
+      return;
+    }
     const message = error.message.split('\n')[0];
     setStatus('error', message.includes('Timeout') ? 'OA 页面未响应。请检查已打开的页面和草稿列表后再试。' : message);
   }
@@ -147,18 +182,20 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         return sendJson(response, 409, { error: '请先处理当前合同。' });
       }
       importing = true;
-      const prior = attachment;
-      attachment = undefined;
       try {
-        if (prior) await rm(dirname(prior), { recursive: true, force: true });
         const name = uploadName(request);
         const bytes = await readBody(request, MAX_CONTRACT_BYTES);
         const report = await readPurchaseContract(name, bytes);
         const directory = await mkdtemp(join(workDirectory, 'contract-'));
         const file = join(directory, name);
         await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
+        const prior = attachment;
         attachment = file;
+        input = undefined;
+        form = undefined;
+        paymentReview = PAYMENT_FIELDS.filter(field => report.fields[field] === '');
         setStatus('idle', '核对资料后即可填写并保存草稿。');
+        if (prior) await rm(dirname(prior), { recursive: true, force: true }).catch(() => {});
         return sendJson(response, 200, report);
       } finally {
         importing = false;
@@ -170,26 +207,47 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       setStatus('running', '正在检查申请资料。');
       try {
         const data = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
-        input = await validateContractInput({ oaUrl: data.oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
-        input.stockOa = data.stockOa;
-        const stock = input.fields.关联采购备货流程;
-        if (input.stockOa === 'yes') {
-          const number = stockOaNumber(stock);
-          if (!number) throw new Error('请填写完整的备货 OA 号。');
-          input.fields.关联采购备货流程 = number;
-        } else if (input.stockOa !== 'no' || stock) {
-          throw new Error('请确认这份合同是否有备货 OA 号。');
+        for (const field of paymentReview) {
+          const value = data.fields?.[field];
+          if (typeof value !== 'string' || !value.trim()) throw new Error(`合同付款条款需核对，请选择「${field}」。`);
         }
+        input = await validateContractInput({ oaUrl: data.oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
+        setStockChoice(input, data.stockOa, input.fields[STOCK_FIELD]);
         input.fields.标题 = parse(input.attachments[0]).name;
         status.oaUrl = input.oaUrl;
         await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
           writeFile(settingsPath, JSON.stringify({ oaUrl: input.oaUrl }, null, 2), { mode: 0o600 })).catch(() => {});
+        const existing = await receipts.find(input);
+        if (existing) {
+          await showReceipt({ ...existing, existing: true });
+          return sendJson(response, 200, status);
+        }
       } catch (error) {
         setStatus('idle', '请核对表单资料。');
         throw error;
       }
       setStatus('running', '正在打开 OA。若登录已过期，请在 OA 页面使用本人账号重新登录。');
       void run().catch(fail);
+      return sendJson(response, 200, status);
+    }
+
+    if (request.url === '/api/revise-stock') {
+      if (status.state !== 'needs-input') return sendJson(response, 409, { error: '当前没有需要更正的合同。' });
+      const previous = status;
+      setStatus('running', '正在核对新的备货关联。');
+      try {
+        const { stockOa, number } = JSON.parse((await readBody(request, 4096)).toString('utf8'));
+        setStockChoice(input, stockOa, number);
+      } catch (error) {
+        status = previous;
+        throw error;
+      }
+      const revised = input.fields[STOCK_FIELD];
+      setStatus('running', '正在核对新的备货关联。');
+      const recheck = revised ? fillContractReview(form, { oaUrl: input.oaUrl, fields: { [STOCK_FIELD]: revised } })
+        : Promise.resolve({ manual: [] });
+      void recheck.then(({ manual }) => saveWhenReady(manual.map(({ reason }) => `${STOCK_FIELD}：${reason}`),
+        { verifyManualStock: true })).catch(fail);
       return sendJson(response, 200, status);
     }
 
