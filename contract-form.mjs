@@ -61,8 +61,16 @@ async function setText(page, cell, name, value) {
   const isDefaultTitle = applicants.length === 1 && current === `合同评审流程-${applicants[0].trim()}`;
   if (current && !isDefaultTitle) throw new Error('已有其他内容，原值已保留');
 
-  await input.fill(value, { timeout: TIMEOUT });
-  await input.blur({ timeout: TIMEOUT });
+  if (name === '标题') {
+    // OA can retain its default title after fill(), so replace it using the native selection.
+    await page.bringToFront();
+    await input.press('ControlOrMeta+A', { timeout: TIMEOUT });
+    await page.keyboard.insertText(value);
+    await input.press('Tab', { timeout: TIMEOUT });
+  } else {
+    await input.fill(value, { timeout: TIMEOUT });
+    await input.blur({ timeout: TIMEOUT });
+  }
   if (!equal((await input.inputValue({ timeout: TIMEOUT })).trim(), value)) {
     throw new Error('OA 显示值与申请资料不一致，请核对');
   }

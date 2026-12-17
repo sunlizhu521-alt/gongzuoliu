@@ -312,6 +312,27 @@ test('fills the correct new form, preserves a zero amount and omitted notes, and
   await verifyNoSubmit(page);
 });
 
+test('replaces the OA default title when filling alone leaves it as a suffix', async (t) => {
+  const page = await openFixture(t);
+  const title = page.locator('#requestname');
+  await title.evaluate(input => {
+    const original = input.value;
+    let selectedWithKeyboard = false;
+    input.addEventListener('keydown', event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') selectedWithKeyboard = true;
+    });
+    input.addEventListener('input', () => {
+      if (!selectedWithKeyboard) input.value += original;
+      selectedWithKeyboard = false;
+    });
+  });
+  const expected = '【示例】测试合同V2.1';
+  const { manual } = await fill(page, { fields: { 标题: expected } });
+  assert.deepEqual(manual, []);
+  assert.equal(await title.inputValue(), expected);
+  await verifyNoSubmit(page);
+});
+
 test('fills the actual payment term when another field displays the same text as its label', async (t) => {
   const page = await openFixture(t);
   const { manual } = await fill(page, { fields: { 采购合同账期: '有账期', 有账期: '票到30天' } });
