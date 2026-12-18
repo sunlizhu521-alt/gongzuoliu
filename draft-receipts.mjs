@@ -2,9 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const localReceipts = fileURLToPath(new URL('./local/draft-receipts/', import.meta.url));
 const uncertain = { requestId: null, uncertain: true };
 
 export class DraftNotAttemptedError extends Error {
@@ -25,7 +23,7 @@ async function hashFile(path) {
   return hash.digest('hex');
 }
 
-export function draftReceipts(directory = localReceipts) {
+export function draftReceipts(directory) {
   async function receiptPath({ oaUrl, attachments, fields, selectionId }) {
     const hashes = (await Promise.all(attachments.map(hashFile))).sort();
     const identity = hashes.length ? ['attachments', hashes] : ['fields', Object.entries(fields).sort()];

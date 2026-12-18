@@ -53,3 +53,6 @@ if ! cmp -s package-lock.json node_modules/.oa-installed-lock.json ||
 fi
 
 "$oa_node" contract-assistant.mjs || fail '启动失败，请查看上方提示后重新启动。'
+if [ -t 0 ]; then
+  read -r -p '按回车关闭窗口。' _ || true
+fi

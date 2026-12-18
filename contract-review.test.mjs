@@ -689,7 +689,7 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { oaUrl });
 });
 
-async function startMockDraftAssistant(t, { transform = html => html } = {}) {
+async function startMockDraftAssistant(t, { transform = html => html, log } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'oa-draft-test-'));
   const settings = join(directory, 'settings.json');
   const context = await browser.newContext();
@@ -715,7 +715,7 @@ async function startMockDraftAssistant(t, { transform = html => html } = {}) {
 
   async function restart() {
     await assistant?.close();
-    assistant = await serveAssistant(context, settings);
+    assistant = await serveAssistant(context, settings, { log });
   }
   await restart();
 
@@ -777,7 +777,8 @@ test('reviews the source title and amount again before resuming a draft save', a
 });
 
 test('corrects a mistyped stock OA number in the original form and saves once', async t => {
-  const app = await startMockDraftAssistant(t);
+  const logs = [];
+  const app = await startMockDraftAssistant(t, { log: line => logs.push(line) });
   const mistyped = 'MDST-WCBH20991231998';
   assert.equal((await app.importContract()).status, 200);
   assert.equal((await app.run(mistyped)).status, 200);
@@ -792,6 +793,10 @@ test('corrects a mistyped stock OA number in the original form and saves once', 
   assert.equal(await page.locator('#stock-workflow-link a').innerText(), stockOaTitle);
   assert.equal(await page.evaluate(() => window.saveCount), 1);
   await verifyNoSubmit(page);
+  assert.ok(logs.includes('【合同评审】测试合同 · 正在填写 OA 表单并上传附件。'));
+  assert.ok(logs.includes('【合同评审】测试合同 · 已暂停，请在助手窗口查看待核对项目。'));
+  assert.ok(logs.includes('【合同评审】测试合同 · 已保存草稿 ID 31001。请在 OA 复核。'));
+  assert.ok(logs.every(line => !line.includes(mistyped) && !line.includes(oaUrl)));
 });
 
 test('requires explicit input for ambiguous payment fields before opening an OA form', async t => {
@@ -811,7 +816,7 @@ test('requires explicit input for ambiguous payment fields before opening an OA 
   }
 });
 
-test('does not open a second form after a lost OA save acknowledgment even after restart', async t => {
+test('blocks retrying a missing acknowledgment in the current session but starts fresh after restart', async t => {
   const app = await startMockDraftAssistant(t, {
     transform: (html, requestId) => html.replace(
       `window.location.hash = '/main/workflow/req?requestid=${requestId}';`,
@@ -826,19 +831,20 @@ test('does not open a second form after a lost OA save acknowledgment even after
   await app.waitForState('save-uncertain');
   assert.deepEqual(saved, [31001]);
 
-  await app.restart();
   assert.equal((await app.importContract()).status, 200);
   const repeated = await app.run();
   assert.equal(repeated.body.state, 'save-uncertain');
   assert.equal(app.formCount(), 1);
   assert.deepEqual(saved, [31001]);
 
-  const next = purchaseContractFile({ filename: '其他合同.docx', supplier: '测试供应商', amount: '82.50', terms: '验收后付款。' });
-  assert.equal((await app.importContract(next)).status, 200);
+  await app.restart();
+  assert.equal((await app.waitForState('idle')).requestId, undefined);
+  assert.equal(app.formCount(), 1);
+  assert.equal((await app.importContract()).status, 200);
   assert.equal((await app.run()).status, 200);
   assert.equal((await app.waitForState('saved')).requestId, '31002');
   assert.deepEqual(saved, [31001, 31002]);
-  assert.equal((await app.importContract(next)).status, 200);
+  assert.equal((await app.importContract()).status, 200);
   const acknowledged = await app.run();
   assert.equal(acknowledged.body.requestId, '31002');
   assert.equal(acknowledged.body.state, 'saved');

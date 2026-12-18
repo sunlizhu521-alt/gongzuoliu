@@ -102,14 +102,14 @@ async function openReviewForm(context, oaUrl) {
   return form;
 }
 
-export async function serveAssistant(context, settingsPath = join(source, 'local', 'assistant-settings.json')) {
+export async function serveAssistant(context, settingsPath = join(source, 'local', 'assistant-settings.json'), { log } = {}) {
   const files = new Map(await Promise.all([
     ['/', 'assistant.html', 'text/html; charset=utf-8'],
     ['/assistant.js', 'assistant.js', 'text/javascript; charset=utf-8'],
   ].map(async ([route, name, type]) => [route, { body: await readFile(join(source, name)), type }])));
   const token = randomBytes(24).toString('base64url');
   const workDirectory = await mkdtemp(join(tmpdir(), 'oa-contract-assistant-'));
-  const receipts = draftReceipts(join(dirname(settingsPath), 'draft-receipts'));
+  const receipts = draftReceipts(join(workDirectory, 'draft-receipts'));
   const preferences = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
   let status = { oaUrl: typeof preferences?.oaUrl === 'string' ? preferences.oaUrl : '', state: 'idle', message: '' };
   let form;
@@ -119,20 +119,32 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   let importing = false;
   let origin;
 
+  function logProgress(message, file = attachment?.file ?? '') {
+    const title = parse(file).name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+    log?.(`【合同评审】${title ? `${title} · ` : ''}${message}`);
+  }
+
   function setStatus(state, message, extra = {}) {
     const stock = input?.stockOa && (state === 'needs-input' || state === 'running')
       ? { stockOa: input.stockOa, stockNumber: input.fields[STOCK_FIELD] ?? '' } : {};
     status = { oaUrl: status.oaUrl, state, message, ...stock, ...extra };
   }
 
+  function reportUncertainSave() {
+    const message = new DraftSaveUncertainError().message;
+    setStatus('save-uncertain', message);
+    logProgress(message);
+  }
+
   async function showReceipt({ requestId, uncertain, existing }) {
     if (uncertain) {
-      setStatus('save-uncertain', new DraftSaveUncertainError().message);
+      reportUncertainSave();
       return;
     }
     const completedAttachment = attachment;
+    logProgress(existing ? `本批草稿 ID ${requestId}。` : `已保存草稿 ID ${requestId}。请在 OA 复核。`);
     attachment = undefined;
-    const message = existing ? `这份合同已有草稿记录 ${requestId}。请在 OA 复核。`
+    const message = existing ? `这份合同在本批已有草稿记录 ${requestId}。请在 OA 复核。`
       : `草稿 ${requestId} 已保存。请在 OA 复核后提交。`;
     setStatus('saved', message, { requestId });
     if (completedAttachment) await rm(dirname(completedAttachment.file), { recursive: true, force: true }).catch(() => {});
@@ -143,16 +155,19 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
     if (missing.length || warnings.length) {
       const message = [...warnings, ...(missing.length ? [`请在 OA 核对并修正 ${missing.join('、')}`] : [])].join('。');
       setStatus('needs-input', message);
+      logProgress('已暂停，请在助手窗口查看待核对项目。');
       await form.bringToFront();
       return;
     }
 
+    logProgress('表单已核对，正在保存草稿。');
     await showReceipt(await receipts.save(input, () => saveContractReview(form, input.oaUrl)));
   }
 
   async function run() {
     form = await openReviewForm(context, input.oaUrl);
     setStatus('running', '正在填写合同评审表单和上传附件。');
+    logProgress('正在填写 OA 表单并上传附件。');
     const { manual } = await fillContractReview(form, input);
     const uploads = await uploadContractAttachments(form, input);
     const issues = manual.map(({ name, reason }) => `${name}：${reason}`);
@@ -161,11 +176,14 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
 
   function fail(error) {
     if (error instanceof DraftSaveUncertainError) {
-      setStatus('save-uncertain', error.message);
+      reportUncertainSave();
       return;
     }
     const message = error.message.split('\n')[0];
-    setStatus('error', message.includes('Timeout') ? 'OA 页面未响应。请检查已打开的页面和草稿列表后再试。' : message);
+    const timeout = message.includes('Timeout');
+    const timeoutMessage = 'OA 页面未响应。请检查已打开的页面和草稿列表后再试。';
+    setStatus('error', timeout ? timeoutMessage : message);
+    logProgress(timeout ? timeoutMessage : '处理失败，请在助手窗口查看错误信息。');
   }
 
   async function handle(request, response) {
@@ -192,8 +210,10 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         return sendJson(response, 409, { error: '请先处理当前合同。' });
       }
       importing = true;
+      let name = '';
       try {
-        const name = uploadName(request);
+        name = uploadName(request);
+        logProgress('已选择，正在读取合同。', name);
         const selectionId = uploadSelectionId(request);
         const bytes = await readBody(request, MAX_CONTRACT_BYTES);
         const report = await readPurchaseContract(name, bytes);
@@ -207,7 +227,11 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         paymentReview = PAYMENT_FIELDS.filter(field => report.fields[field] === '');
         setStatus('idle', '核对资料后即可填写并保存草稿。');
         if (prior) await rm(dirname(prior.file), { recursive: true, force: true }).catch(() => {});
+        logProgress('合同已读取。');
         return sendJson(response, 200, report);
+      } catch (error) {
+        logProgress('读取失败，请在助手窗口查看错误信息。', name);
+        throw error;
       } finally {
         importing = false;
       }
@@ -249,9 +273,11 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
           writeFile(settingsPath, JSON.stringify({ oaUrl: input.oaUrl }, null, 2), { mode: 0o600 })).catch(() => {});
       } catch (error) {
         setStatus('idle', '请核对表单资料。');
+        logProgress('申请资料待核对，请查看助手窗口的提示。');
         throw error;
       }
       setStatus('running', '正在打开 OA。若登录已过期，请在 OA 页面使用本人账号重新登录。');
+      logProgress('正在打开 OA，登录过期时请在浏览器登录。');
       void run().catch(fail);
       return sendJson(response, 200, status);
     }
@@ -265,10 +291,12 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         setStockChoice(input, stockOa, number);
       } catch (error) {
         status = previous;
+        logProgress('更正失败，请在助手窗口核对备货关联。');
         throw error;
       }
       const revised = input.fields[STOCK_FIELD];
       setStatus('running', '正在核对新的备货关联。');
+      logProgress('正在核对更正后的备货关联。');
       const recheck = revised ? fillContractReview(form, { oaUrl: input.oaUrl, fields: { [STOCK_FIELD]: revised } })
         : Promise.resolve({ manual: [] });
       void recheck.then(({ manual }) => saveWhenReady(manual.map(({ reason }) => `${STOCK_FIELD}：${reason}`),
@@ -279,6 +307,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
     if (request.url === '/api/resume') {
       if (status.state !== 'needs-input') return sendJson(response, 409, { error: '当前没有需要复查的合同。' });
       setStatus('running', '正在重新检查必填项、关联和附件。');
+      logProgress(status.message);
       void saveWhenReady([], { verifyManualStock: true }).catch(fail);
       return sendJson(response, 200, status);
     }
@@ -294,6 +323,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
+  logProgress('助手已就绪，请在浏览器选择合同。');
   return {
     url: `${origin}/#${token}`,
     async close() {
@@ -307,18 +337,12 @@ async function main() {
   const context = await launchOaBrowser();
   const closed = once(context, 'close');
   const closeContext = () => void context.close().catch(() => {});
-  const watchPage = page => page.once('close', () => {
-    if (context.pages().every(openPage => openPage.isClosed())) closeContext();
-  });
-  context.on('page', watchPage);
-  context.pages().forEach(watchPage);
   process.once('SIGINT', closeContext);
   let assistant;
   try {
-    assistant = await serveAssistant(context);
-    const pages = context.pages();
-    const restoredWizard = pages.find(page => /^http:\/\/127\.0\.0\.1:\d+\/#[-\w]{32}$/.test(page.url()));
-    const wizard = restoredWizard ?? pages.find(page => page.url() === 'about:blank') ?? await context.newPage();
+    assistant = await serveAssistant(context, undefined, { log: console.log });
+    const wizard = context.pages()[0] ?? await context.newPage();
+    wizard.once('close', closeContext);
     await wizard.goto(assistant.url);
     await wizard.bringToFront();
     await closed;

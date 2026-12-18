@@ -57,6 +57,7 @@ copy /y "package-lock.json" "%OA_WINDOWS_LOCK%" >nul || goto write_error
 :start
 "%OA_NODE%" contract-assistant.mjs || goto start_error
 popd
+pause
 exit /b 0
 
 :files_error

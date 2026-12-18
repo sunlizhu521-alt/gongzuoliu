@@ -18,14 +18,19 @@ export async function launchOaBrowser({ profileRoot = userProfileRoot(), headles
   const options = {
     headless,
     viewport: null,
-    args: ['--restore-last-session'],
+    args: ['--restore-last-session', '--app=about:blank'],
     ignoreDefaultArgs: ['--use-mock-keychain', '--password-store=basic'],
   };
   async function launch(channel) {
     const profile = join(profileRoot, channel ?? 'chromium');
     await mkdir(profile, { recursive: true, mode: 0o700 });
     try {
-      return await chromium.launchPersistentContext(profile, { ...options, channel });
+      const context = await chromium.launchPersistentContext(profile, { ...options, channel });
+      // Keep the profile's login cookies while discarding its unopened, restored pages.
+      const initialPages = context.pages();
+      const blank = initialPages.find(page => page.url() === 'about:blank') ?? await context.newPage();
+      await Promise.all(initialPages.filter(page => page !== blank).map(page => page.close()));
+      return context;
     } catch (error) {
       if (/ProcessSingleton|SingletonLock|opening in existing browser session|(?:profile|user data directory).*(?:in use|locked)/i.test(error.message)) {
         throw new Error('合同评审窗口已打开，请回到原窗口继续处理。', { cause: error });

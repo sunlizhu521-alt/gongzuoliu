@@ -1,17 +1,11 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { readContractInput } from './contract-input.mjs';
 import { draftReceipts, DraftSaveUncertainError } from './draft-receipts.mjs';
-
-function reportPreviousSave(receipt) {
-  if (receipt.uncertain) {
-    console.error('这份合同的上次保存结果尚未确认，请先在 OA 核对草稿列表。');
-    process.exitCode = 1;
-    return;
-  }
-  console.log(`这份合同已有 OA 草稿记录 ${receipt.requestId}，请在 OA 核对。`);
-}
 
 async function run() {
   const args = process.argv.slice(2);
@@ -26,13 +20,6 @@ async function run() {
   const input = await readContractInput(path);
   console.log(`已校验 ${Object.keys(input.fields).length} 项字段和 ${input.attachments.length} 个附件。`);
   if (validateOnly) return;
-
-  const receipts = draftReceipts();
-  const prior = await receipts.find(input);
-  if (prior) {
-    reportPreviousSave(prior);
-    return;
-  }
 
   const { chromium } = await import('playwright');
   const browser = await chromium.launch({ headless: false });
@@ -70,13 +57,16 @@ async function run() {
     if (missing.length) {
       console.log(`草稿尚待处理 ${missing.join('、')}。请在 OA 补齐后保存。`);
     } else {
+      const directory = await mkdtemp(join(tmpdir(), 'oa-contract-review-'));
       try {
+        const receipts = draftReceipts(directory);
         const record = await receipts.save(input, () => saveContractReview(form, input.oaUrl));
-        if (record.existing) reportPreviousSave(record);
-        else console.log(`已保存 OA 草稿，流程记录 ID ${record.requestId}。请复核草稿后在 OA 手动提交。`);
+        console.log(`已保存 OA 草稿，流程记录 ID ${record.requestId}。请复核草稿后在 OA 手动提交。`);
       } catch (error) {
         console.error(error.message.split('\n')[0]);
         if (error instanceof DraftSaveUncertainError) process.exitCode = 1;
+      } finally {
+        await rm(directory, { recursive: true, force: true });
       }
     }
     await terminal.question('处理完成后按回车关闭本次浏览器。');
