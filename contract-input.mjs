@@ -20,7 +20,7 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseOaUrl(value) {
+export function parseOaUrl(value) {
   if (typeof value !== 'string' || !/^https?:\/\//i.test(value.trim())) {
     throw new Error('oaUrl 必须是以 http:// 或 https:// 开头的完整 OA 地址。');
   }

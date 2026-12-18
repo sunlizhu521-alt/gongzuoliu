@@ -53,6 +53,8 @@ let actionVersion = 0;
 let activeStock;
 let selectedFiles = [];
 let fileIndex = -1;
+let batchActive = false;
+let currentDraftId = '';
 const fileResults = new Map();
 
 async function api(path, options = {}) {
@@ -70,11 +72,15 @@ function syncControls() {
   const inProgress = ongoingStates.has(state);
   const uncertain = state === 'save-uncertain';
   const needsInput = state === 'needs-input';
+  const isBatch = selectedFiles.length > 1;
   source.disabled = !connected || busy || inProgress;
   fileField.hidden = uncertain;
   oaUrl.disabled = uncertain;
   fieldset.disabled = !connected || !hasFile || busy || inProgress || state !== 'idle';
+  // In a batch the server checks for an existing receipt before requiring new draft fields.
+  form.noValidate = isBatch;
   run.disabled = fieldset.disabled;
+  run.textContent = isBatch ? '批量保存草稿' : '填表并保存';
   run.hidden = needsInput || uncertain || state === 'saved';
   resume.hidden = !needsInput;
   resume.disabled = busy;
@@ -113,10 +119,14 @@ function showState(data) {
   if (!states.has(data.state)) throw new Error('工作流返回了无法识别的状态。');
   connected = true;
   state = data.state;
+  currentDraftId = state === 'saved' && /^[1-9]\d*$/u.test(data.requestId ?? '') ? data.requestId : '';
   if (!oaUrl.value && data.oaUrl) oaUrl.value = data.oaUrl;
-  if (state === 'saved' || state === 'save-uncertain' || state === 'error') hasFile = false;
+  if (state === 'saved' || state === 'save-uncertain' || state === 'error') {
+    hasFile = false;
+    if (!currentDraftId) batchActive = false;
+  }
   if (fileIndex >= 0) {
-    if (state === 'saved' && data.requestId) fileResults.set(fileIndex, `草稿记录 ID ${data.requestId}`);
+    if (currentDraftId) fileResults.set(fileIndex, `草稿记录 ID ${currentDraftId}`);
     if (state === 'save-uncertain') fileResults.set(fileIndex, '保存结果待核对');
     if (state === 'error') fileResults.set(fileIndex, '处理失败');
     showQueue();
@@ -132,10 +142,18 @@ function showState(data) {
   } else {
     activeStock = undefined;
   }
-  const message = data.message || defaultMessage[state];
-  showMessage(state === 'saved' ? `${message}回到此页可继续处理下一份。` : message);
-  requestId.textContent = data.requestId ? `草稿记录 ID ${data.requestId}` : '';
-  requestId.hidden = !data.requestId;
+  let message = data.message || defaultMessage[state];
+  if (state === 'saved') {
+    if (!currentDraftId) message = '未取得有效的草稿编号，已停止。请到 OA 核对当前合同。';
+    else if (selectedFiles.length <= 1) message += '回到此页可继续处理下一份。';
+    else if (fileIndex + 1 === selectedFiles.length) message += '本批处理结束，请核对草稿记录。';
+    else if (!batchActive) message += '本批已暂停，确认后可继续处理下一份。';
+  } else if (selectedFiles.length > 1 && ['needs-input', 'save-uncertain', 'error'].includes(state)) {
+    message = `批次停在当前合同。${message}`;
+  }
+  showMessage(message);
+  requestId.textContent = currentDraftId ? `草稿记录 ID ${currentDraftId}` : '';
+  requestId.hidden = !currentDraftId;
   syncControls();
   schedulePoll();
 }
@@ -149,10 +167,14 @@ async function readState() {
   const version = actionVersion;
   try {
     const data = await api('/api/state');
-    if (version === actionVersion) showState(data);
+    if (version === actionVersion) {
+      showState(data);
+      advanceBatch();
+    }
   } catch (error) {
     if (version !== actionVersion) return;
-    showMessage(error.message, 'error');
+    batchActive = false;
+    showMessage(selectedFiles.length > 1 ? `批次停在当前合同。${error.message}` : error.message, 'error');
     schedulePoll();
   }
 }
@@ -216,10 +238,13 @@ function fillImported(data) {
   showImport('文件已读取，请核对识别结果和带星号的字段。', notices);
 }
 
-async function importContract(index) {
+async function importContract(index, runAfterImport = false) {
   fileIndex = index;
   const file = selectedFiles[index];
   hasFile = false;
+  currentDraftId = '';
+  requestId.textContent = '';
+  requestId.hidden = true;
   setBusy(true);
   showQueue();
   showImport('正在读取合同…');
@@ -233,22 +258,24 @@ async function importContract(index) {
     hasFile = true;
     state = 'idle';
     activeStock = undefined;
-    requestId.textContent = '';
-    requestId.hidden = true;
-    showMessage(defaultMessage.idle);
+    showMessage(selectedFiles.length > 1 ? '点击「批量保存草稿」后，将按顺序处理本批合同。' : defaultMessage.idle);
   } catch (error) {
+    batchActive = false;
     fileResults.set(index, '读取失败');
     if (index + 1 === selectedFiles.length) fileInput.value = '';
     showQueue();
     showImport('', [error.message]);
+    if (selectedFiles.length > 1) showMessage('批次停在当前合同。请核对读取错误。', 'error');
   } finally {
     setBusy(false);
   }
+  if (runAfterImport && hasFile) runCurrent();
 }
 
 fileInput.addEventListener('change', () => {
   if (busy || ongoingStates.has(state)) return;
   selectedFiles = [...fileInput.files];
+  batchActive = false;
   fileResults.clear();
   if (selectedFiles.length) {
     void importContract(0);
@@ -266,28 +293,52 @@ async function sendAction(path, options) {
   try {
     showState(await api(path, { method: 'POST', ...options }));
   } catch (error) {
-    showMessage(error.message, 'error');
+    batchActive = false;
+    showMessage(selectedFiles.length > 1 ? `批次停在当前合同。${error.message}` : error.message, 'error');
   } finally {
     setBusy(false);
+    advanceBatch();
   }
+}
+
+function advanceBatch() {
+  if (!batchActive || busy || !currentDraftId) return;
+  if (fileIndex + 1 < selectedFiles.length) void importContract(fileIndex + 1, true);
+  else batchActive = false;
+}
+
+function runCurrent() {
+  const fieldsToSave = fields.filter(field => !field.disabled && field.value.trim())
+    .map(field => [field.name, field.value.trim()]);
+  void sendAction('/api/run', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      oaUrl: oaUrl.value.trim(),
+      stockOa: stockOaStatus.value,
+      fields: Object.fromEntries(fieldsToSave),
+      ...(batchActive ? { batch: true } : {}),
+    }),
+  });
 }
 
 form.addEventListener('submit', event => {
   event.preventDefault();
-  if (!hasFile || busy || state !== 'idle' || !form.reportValidity()) return;
-  const entries = fields.filter(field => !field.disabled && field.value.trim()).map(field => [field.name, field.value.trim()]);
-  void sendAction('/api/run', {
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ oaUrl: oaUrl.value.trim(), stockOa: stockOaStatus.value, fields: Object.fromEntries(entries) }),
-  });
+  if (!hasFile || busy || state !== 'idle') return;
+  const isBatch = selectedFiles.length > 1;
+  if (!isBatch && !form.reportValidity()) return;
+  batchActive = isBatch;
+  runCurrent();
 });
 
 resume.addEventListener('click', () => {
-  if (!busy && state === 'needs-input') void sendAction('/api/resume');
+  if (busy || state !== 'needs-input') return;
+  batchActive = selectedFiles.length > 1;
+  void sendAction('/api/resume');
 });
 stockRevision.addEventListener('submit', event => {
   event.preventDefault();
   if (busy || state !== 'needs-input' || !stockRevision.reportValidity()) return;
+  batchActive = selectedFiles.length > 1;
   void sendAction('/api/revise-stock', {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

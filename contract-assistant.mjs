@@ -7,13 +7,14 @@ import { dirname, extname, join, parse } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
 import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
-import { stockOaNumber, validateContractInput } from './contract-input.mjs';
+import { parseOaUrl, stockOaNumber, validateContractInput } from './contract-input.mjs';
 import { draftReceipts, DraftSaveUncertainError } from './draft-receipts.mjs';
 import { launchOaBrowser } from './oa-browser.mjs';
 
 const source = dirname(fileURLToPath(import.meta.url));
 const STOCK_FIELD = '关联采购备货流程';
 const PAYMENT_FIELDS = ['采购合同账期', '预付款比例'];
+const BATCH_REQUIRED = ['客户/供应商', '合同类型', '合同性质', '合计金额', '预付款比例'];
 
 function setStockChoice(input, status, value) {
   if (value != null && typeof value !== 'string') throw new Error('请填写完整的备货 OA 号。');
@@ -207,21 +208,32 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       setStatus('running', '正在检查申请资料。');
       try {
         const data = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
+        const oaUrl = parseOaUrl(data?.oaUrl);
+        const existing = await receipts.find({ oaUrl, attachments: [attachment], fields: {} });
+        if (existing) {
+          status.oaUrl = oaUrl;
+          await showReceipt({ ...existing, existing: true });
+          return sendJson(response, 200, status);
+        }
+        if (data.batch === true) {
+          const required = data.fields?.合同性质 === '原材料/成品采购合同'
+            ? [...BATCH_REQUIRED, '采购合同账期'] : BATCH_REQUIRED;
+          const missing = required.filter(field => {
+            const value = data.fields?.[field];
+            return typeof value !== 'string' || !value.trim();
+          });
+          if (missing.length) throw new Error(`请补齐当前合同的「${missing.join('、')}」。`);
+        }
         for (const field of paymentReview) {
           const value = data.fields?.[field];
           if (typeof value !== 'string' || !value.trim()) throw new Error(`合同付款条款需核对，请选择「${field}」。`);
         }
-        input = await validateContractInput({ oaUrl: data.oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
+        input = await validateContractInput({ oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
         setStockChoice(input, data.stockOa, input.fields[STOCK_FIELD]);
         input.fields.标题 = parse(input.attachments[0]).name;
         status.oaUrl = input.oaUrl;
         await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
           writeFile(settingsPath, JSON.stringify({ oaUrl: input.oaUrl }, null, 2), { mode: 0o600 })).catch(() => {});
-        const existing = await receipts.find(input);
-        if (existing) {
-          await showReceipt({ ...existing, existing: true });
-          return sendJson(response, 200, status);
-        }
       } catch (error) {
         setStatus('idle', '请核对表单资料。');
         throw error;

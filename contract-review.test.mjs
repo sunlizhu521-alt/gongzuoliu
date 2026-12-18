@@ -508,15 +508,18 @@ test('rejects saving from a different origin or an existing form without clickin
   }
 });
 
-function purchaseContractFile({ filename, supplier, amount, terms, stockNumber }) {
+function purchaseContractFile({ filename, supplier, amount, terms, stockNumber, withMaterials = false }) {
   const lines = ['采购合同', '甲方：测试签约主体', `乙方：${supplier}`, `合计：人民币${amount}元`, `付款方式：${terms}`];
   if (stockNumber) lines.push(`备货OA号：${stockNumber}`);
   const paragraphs = lines
     .map(line => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`).join('');
+  const materials = withMaterials ? '<w:tbl>' + [['物料名称', '型号', '采购数量'], ['测试物料', 'TEST-A', '1']]
+    .map(row => `<w:tr>${row.map(cell => `<w:tc><w:p><w:r><w:t>${cell}</w:t></w:r></w:p></w:tc>`).join('')}</w:tr>`)
+    .join('') + '</w:tbl>' : '';
   const contents = zipSync({
     '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
     '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
-    'word/document.xml': strToU8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}</w:body></w:document>`),
+    'word/document.xml': strToU8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}${materials}</w:body></w:document>`),
   });
   return {
     name: filename,
@@ -742,7 +745,12 @@ async function startMockDraftAssistant(t, { transform = html => html } = {}) {
     } while (Date.now() < deadline);
     assert.fail(`等待 ${state}，实际状态 ${JSON.stringify(last)}`);
   }
-  return { context, restart, send, run, importContract, waitForState, formCount: () => formCount };
+  async function openWizard() {
+    const wizard = await context.newPage();
+    await wizard.goto(assistant.url);
+    return wizard;
+  }
+  return { context, restart, send, run, importContract, waitForState, openWizard, formCount: () => formCount };
 }
 
 test('reviews the source title and amount again before resuming a draft save', async t => {
@@ -942,60 +950,118 @@ test('ignores a late status reply from the previous contract after importing ano
   assert.equal(await wizard.locator('#amount').isEnabled(), true);
 });
 
-test('queues multiple files in selection order and reviews each before saving its own draft', async t => {
-  const filenames = ['同名测试合同.docx', '同名测试合同.docx'];
-  const amounts = ['42.00', '88.00'];
-  const documents = filenames.map((filename, index) => purchaseContractFile({
-    filename, amount: amounts[index], supplier: `测试供应商${index + 1}`, terms: '',
+const batchFields = {
+  ...scenarioFields,
+  合同性质: '原材料/成品采购合同',
+  采购合同账期: '有账期',
+  有账期: '票到30天',
+  关联采购备货流程: stockOaNumber,
+};
+
+function batchFiles(filenames, amounts = []) {
+  return filenames.map((filename, index) => purchaseContractFile({
+    filename, supplier: `测试供应商${index + 1}`, amount: amounts[index] ?? '10.00', terms: '',
   }));
+}
+
+test('one click saves the whole batch in order and keeps existing draft receipts', async t => {
+  const filenames = ['同名测试合同.docx', '已有草稿的合同.docx', '同名测试合同.docx'];
+  const amounts = ['42.00', '0.00', '88.00'];
+  const documents = batchFiles(filenames, amounts);
+  const receipts = ['78101', '76002', '78102'];
   const imports = [];
   const saves = [];
+  const operations = [];
   const wizard = await openWizardFixture(t, (path, request) => {
     if (path === '/api/import') {
       const index = imports.length;
       imports.push(request.postDataBuffer());
-      return { fields: { ...scenarioFields, 合计金额: amounts[index] } };
+      operations.push('import ' + index);
+      return { fields: { ...batchFields, 合计金额: amounts[index] } };
     }
     if (path === '/api/run') {
-      saves.push(request.postDataJSON());
-      return { state: 'saved', requestId: String(78101 + saves.length - 1) };
+      const index = saves.length;
+      const input = request.postDataJSON();
+      assert.equal(input.batch, true);
+      saves.push(input);
+      operations.push('run ' + index);
+      const requestId = receipts[index];
+      return { state: 'saved', requestId, message: index === 1 ? `这份合同已有草稿记录 ${requestId}。` : '' };
     }
+    assert.equal(path, '/api/state');
     return { state: 'idle', oaUrl };
   });
 
   await wizard.locator('#contract-file').setInputFiles(documents);
-  const status = wizard.locator('#queue-status');
-  const results = wizard.locator('#queue-results');
   await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
-  assert.match(await status.textContent(), /第 1 \/ 2 份/);
+  assert.match(await wizard.locator('#queue-status').textContent(), /第 1 \/ 3 份/);
   assert.deepEqual(imports, [documents[0].buffer]);
   assert.deepEqual(saves, []);
   assert.equal(await wizard.locator('#amount').inputValue(), amounts[0]);
 
-  await wizard.locator('#stock-oa-status').selectOption('no');
-  await wizard.getByRole('button', { name: '填表并保存' }).click();
-  await wizard.locator('#request-id').filter({ hasText: '78101' }).waitFor();
-  assert.deepEqual(await results.locator('li').allTextContents(), ['1. 同名测试合同.docx · 草稿记录 ID 78101']);
-
-  await wizard.getByRole('button', { name: '继续处理下一份' }).click();
-  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
-  assert.match(await status.textContent(), /第 2 \/ 2 份/);
+  await wizard.locator('#run').click();
+  const results = wizard.locator('#queue-results');
+  await results.getByText('3. 同名测试合同.docx · 草稿记录 ID 78102', { exact: true }).waitFor();
+  assert.deepEqual(operations, ['import 0', 'run 0', 'import 1', 'run 1', 'import 2', 'run 2']);
   assert.deepEqual(imports, documents.map(document => document.buffer));
-  assert.equal(saves.length, 1);
-  assert.equal(await wizard.locator('#amount').inputValue(), amounts[1]);
+  assert.deepEqual(saves.map(save => save.fields.合计金额), amounts);
+  assert.deepEqual(await results.locator('li').allTextContents(), filenames.map((file, index) =>
+    `${index + 1}. ${file} · 草稿记录 ID ${receipts[index]}`));
+});
+
+test('stops batch on missing data, then uses manual correction and OA review to resume', async t => {
+  const filenames = ['第一份.docx', '待补合同.docx', '最后一份.docx'];
+  const imports = [];
+  const operations = [];
+  let state = { state: 'idle', oaUrl };
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/import') {
+      const index = imports.length;
+      imports.push(decodeURIComponent(request.headers()['x-file-name']));
+      operations.push('import ' + index);
+      return { fields: { ...batchFields, 关联采购备货流程: index === 1 ? '' : stockOaNumber } };
+    }
+    if (path === '/api/run') {
+      const index = imports.length - 1;
+      operations.push('run ' + index);
+      const input = request.postDataJSON();
+      assert.equal(input.batch, true);
+      if (index === 1) {
+        if (!input.stockOa) return { error: '请确认这份合同是否有备货 OA 号。' };
+        assert.equal(input.stockOa, 'no');
+        return (state = { state: 'needs-input', message: 'OA 要求核对合同。' });
+      }
+      return (state = { state: 'saved', requestId: String(78201 + index) });
+    }
+    if (path === '/api/resume') {
+      operations.push('resume');
+      return (state = { state: 'saved', requestId: '78202' });
+    }
+    assert.equal(path, '/api/state');
+    return state;
+  });
+  const run = wizard.locator('#run');
+  await wizard.locator('#contract-file').setInputFiles(batchFiles(filenames));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  await run.click();
+  await wizard.locator('#queue-status').filter({ hasText: /第 2 \/ 3 份/ }).waitFor();
+  await wizard.getByText(/请确认这份合同是否有备货 OA 号/).waitFor();
+  assert.deepEqual(imports, filenames.slice(0, 2));
+  assert.deepEqual(operations, ['import 0', 'run 0', 'import 1', 'run 1']);
   assert.equal(await wizard.locator('#stock-oa-status').inputValue(), '');
 
   await wizard.locator('#stock-oa-status').selectOption('no');
-  await wizard.getByRole('button', { name: '填表并保存' }).click();
-  await wizard.locator('#request-id').filter({ hasText: '78102' }).waitFor();
-  assert.deepEqual(saves.map(save => save.fields.合计金额), amounts);
-  assert.deepEqual(await results.locator('li').allTextContents(), [
-    '1. 同名测试合同.docx · 草稿记录 ID 78101',
-    '2. 同名测试合同.docx · 草稿记录 ID 78102',
-  ]);
+  await run.click();
+  await wizard.getByText(/OA 要求核对合同/).waitFor();
+  assert.deepEqual(imports, filenames.slice(0, 2));
+  assert.deepEqual(operations, ['import 0', 'run 0', 'import 1', 'run 1', 'run 1']);
+  await wizard.locator('#resume').click();
+  await wizard.locator('#queue-results').getByText('3. 最后一份.docx · 草稿记录 ID 78203', { exact: true }).waitFor();
+  assert.deepEqual(imports, filenames);
+  assert.deepEqual(operations, ['import 0', 'run 0', 'import 1', 'run 1', 'run 1', 'resume', 'import 2', 'run 2']);
 });
 
-test('stops the queue on uncertain save or import failure until the user chooses to continue', async t => {
+test('stops the batch on uncertain save or import failure until the user chooses to continue', async t => {
   const filenames = ['待核对回执.docx', '导入失败.docx', '后续文件.docx'];
   const imports = [];
   let saveAttempts = 0;
@@ -1004,21 +1070,18 @@ test('stops the queue on uncertain save or import failure until the user chooses
       const name = decodeURIComponent(request.headers()['x-file-name']);
       imports.push(name);
       if (name === filenames[1]) return { error: '无法解析此合同' };
-      return { fields: scenarioFields };
+      return { fields: batchFields };
     }
     if (path === '/api/run') {
       saveAttempts += 1;
       return { state: 'save-uncertain', message: '保存结果待确认。' };
     }
+    assert.equal(path, '/api/state');
     return { state: 'idle', oaUrl };
   });
-  const documents = filenames.map(filename => purchaseContractFile({
-    filename, supplier: '测试供应商', amount: '10.00', terms: '',
-  }));
-  const run = wizard.getByRole('button', { name: '填表并保存' });
-  await wizard.locator('#contract-file').setInputFiles(documents);
+  const run = wizard.locator('#run');
+  await wizard.locator('#contract-file').setInputFiles(batchFiles(filenames));
   await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
-  await wizard.locator('#stock-oa-status').selectOption('no');
   await run.click();
   const continueAfterUncertain = wizard.getByRole('button', { name: '处理队列中的下一份' });
   await continueAfterUncertain.waitFor();
@@ -1029,12 +1092,110 @@ test('stops the queue on uncertain save or import failure until the user chooses
   await wizard.getByText('无法解析此合同').waitFor();
   assert.deepEqual(imports, filenames.slice(0, 2));
   assert.equal(saveAttempts, 1);
-  await wizard.getByRole('button', { name: '跳过此文件，继续下一份' }).click();
-  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
-  assert.deepEqual(imports, filenames);
-  assert.equal(saveAttempts, 1);
+  assert.ok(await wizard.getByRole('button', { name: '跳过此文件，继续下一份' }).isVisible());
   assert.deepEqual(await wizard.locator('#queue-results li').allTextContents(), [
     '1. 待核对回执.docx · 保存结果待核对',
     '2. 导入失败.docx · 读取失败',
   ]);
+});
+
+test('stops on a broken file reached by automatic advancement', async t => {
+  const filenames = ['已保存.docx', '打不开.docx', '未处理.docx'];
+  const imports = [];
+  let saves = 0;
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/import') {
+      const name = decodeURIComponent(request.headers()['x-file-name']);
+      imports.push(name);
+      return name === filenames[1] ? { error: '无法解析本批合同。' } : { fields: batchFields };
+    }
+    if (path === '/api/run') {
+      saves += 1;
+      return { state: 'saved', requestId: '78401' };
+    }
+    assert.equal(path, '/api/state');
+    return { state: 'idle', oaUrl };
+  });
+  await wizard.locator('#contract-file').setInputFiles(batchFiles(filenames));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  await wizard.getByRole('button', { name: '批量保存草稿', exact: true }).click();
+  await wizard.getByText('无法解析本批合同。', { exact: true }).waitFor();
+  assert.match(await wizard.locator('#queue-status').innerText(), /第 2 \/ 3 份.*打不开/);
+  assert.deepEqual(imports, filenames.slice(0, 2));
+  assert.equal(saves, 1);
+  assert.deepEqual(await wizard.locator('#queue-results li').allTextContents(), [
+    '1. 已保存.docx · 草稿记录 ID 78401',
+    '2. 打不开.docx · 读取失败',
+  ]);
+});
+
+test('keeps the batch stopped after status polling fails even if a receipt arrives later', async t => {
+  const filenames = ['回执核对.docx', '下一份.docx'];
+  const imports = [];
+  let statusPolls = 0;
+  let running = false;
+  let allowReceipt;
+  const receiptMayArrive = new Promise(resolve => { allowReceipt = resolve; });
+  t.after(() => allowReceipt());
+  const wizard = await openWizardFixture(t, async (path, request) => {
+    if (path === '/api/import') {
+      imports.push(decodeURIComponent(request.headers()['x-file-name']));
+      return { fields: batchFields };
+    }
+    if (path === '/api/run') {
+      running = true;
+      return { state: 'running' };
+    }
+    assert.equal(path, '/api/state');
+    if (!running) return { state: 'idle', oaUrl };
+    if (++statusPolls === 1) return { error: '暂时无法查询保存状态。' };
+    await receiptMayArrive;
+    return { state: 'saved', requestId: '78301' };
+  });
+  await wizard.locator('#contract-file').setInputFiles(batchFiles(filenames));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  await wizard.locator('#run').click();
+  await wizard.getByText(/暂时无法查询保存状态/).waitFor();
+  assert.deepEqual(imports, filenames.slice(0, 1));
+
+  allowReceipt();
+  await wizard.locator('#request-id').filter({ hasText: '78301' }).waitFor();
+  await wizard.evaluate(() => new Promise(requestAnimationFrame));
+  assert.deepEqual(imports, filenames.slice(0, 1));
+  assert.match(await wizard.locator('#queue-status').textContent(), /第 1 \/ 2 份/);
+});
+
+test('batch saves new drafts once and leaves existing OA forms and submit untouched', async t => {
+  const app = await startMockDraftAssistant(t, {
+    transform: html => html.replace('"stamp":["测试合同章"]', '"stamp":["测试合同章","测试签约主体-合同章"]'),
+  });
+  const files = ['首份测试合同.docx', '已有草稿测试合同.docx', '末份测试合同.docx'].map((filename, index) =>
+    purchaseContractFile({
+      filename, supplier: `测试供应商${index + 1}`, amount: ['42.00', '82.50', '0.00'][index],
+      terms: '验收完成并收到发票后30个工作日内支付全部货款。',
+      stockNumber: index === 1 ? undefined : stockOaNumber, withMaterials: index !== 1,
+    }));
+  assert.equal((await app.importContract(files[1])).status, 200);
+  assert.equal((await app.run(stockOaNumber)).status, 200);
+  assert.equal((await app.waitForState('saved')).requestId, '31001');
+
+  const wizard = await app.openWizard();
+  await wizard.locator('#contract-file').setInputFiles(files);
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  await wizard.locator('#run').click();
+  const results = wizard.locator('#queue-results');
+  await results.getByText('3. 末份测试合同.docx · 草稿记录 ID 31003', { exact: true }).waitFor({ timeout: 30000 });
+  assert.deepEqual(await results.locator('li').allTextContents(), [
+    '1. 首份测试合同.docx · 草稿记录 ID 31002',
+    '2. 已有草稿测试合同.docx · 草稿记录 ID 31001',
+    '3. 末份测试合同.docx · 草稿记录 ID 31003',
+  ]);
+  assert.equal(app.formCount(), 3);
+  for (const [requestId, file] of [[31001, files[1]], [31002, files[0]], [31003, files[2]]]) {
+    const form = app.context.pages().find(current => current.url().includes(`requestid=${requestId}`));
+    assert.ok(form);
+    assert.equal(await form.locator('#attachments a').textContent(), file.name);
+    assert.equal(await form.evaluate(() => window.saveCount), 1);
+    await verifyNoSubmit(form);
+  }
 });
