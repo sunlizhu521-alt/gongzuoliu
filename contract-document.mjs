@@ -5,6 +5,7 @@ export const MAX_CONTRACT_BYTES = 24 * 1024 * 1024;
 const XML_LIMIT = 6 * 1024 * 1024;
 const SHEET_XML = /^xl\/worksheets\/sheet\d+\.xml$/;
 const INVOICE_DAYS = new Set(['7', '10', '15', '20', '30', '45', '60', '90', '120', '150']);
+const ZERO_ADVANCE = '预付款0%（货到付款）';
 const FULL_ADVANCE = '预付款100%（款到发货）';
 
 function officeXml(bytes, accept) {
@@ -369,7 +370,7 @@ function advanceOption(rows, payment, affirmative, cashOnDelivery) {
   if (!rowValues.length && !advanceWords.test(payment)) return undefined;
   if (unique.length !== 1 || unique[0] < 0 || unique[0] > 100 || (cashOnDelivery && unique[0] > 0)) return '';
   const [percent] = unique;
-  if (percent === 0) return '预付款0%（货到付款）';
+  if (percent === 0) return ZERO_ADVANCE;
   if (percent <= 30) return '预付款小于等于30%';
   if (percent < 50) return '预付款大于30%，小于50%';
   if (percent < 100) return '预付款大于等于50%';
@@ -444,6 +445,10 @@ function extractFields(rows, sheet) {
     (advance === undefined || advance === FULL_ADVANCE);
   const conflictingPayment = (cashOnDelivery && (paidBeforeDelivery || invoiceMatch.length > 0)) ||
     (paidBeforeDelivery && invoiceMatch.length > 0 && advance === undefined && !laterPayment);
+  const deferredPayment = days
+    ? paymentText.slice(invoiceMatch[0].index + invoiceMatch[0][0].length).split(/[。;；\r\n]/, 1)[0] : '';
+  const conflictingAdvance = advance && advance !== ZERO_ADVANCE &&
+    /(?<![不未])支付(?:全款|(?:全部|全额)(?:货款|合同款)|合同总价款)(?!\s*(?:的|中|\d|百分之))/.test(deferredPayment);
   if (days && INVOICE_DAYS.has(days) && !noTerm && !conflictingPayment && !/分期|月结/.test(paymentText)) {
     fields.采购合同账期 = '有账期';
     fields.有账期 = `票到${days}天`;
@@ -458,10 +463,11 @@ function extractFields(rows, sheet) {
   }
   const noPrepaymentChoice = !cashOnDelivery && !days && !paidBeforeDelivery &&
     payment.some(text => /[□☐▢]\s*(?:先款后货|预付|定金)/.test(text));
-  if (conflictingPayment || (advance === undefined && noPrepaymentChoice)) fields.预付款比例 = '';
+  if (conflictingPayment || conflictingAdvance || (advance === undefined && noPrepaymentChoice)) fields.预付款比例 = '';
   else if (advance !== undefined) fields.预付款比例 = advance;
   else if (fullBeforeDelivery) fields.预付款比例 = FULL_ADVANCE;
-  if (fields.预付款比例 === '') notices.push('合同提及预付款或定金，请核对并选择「预付款比例」。');
+  if (conflictingAdvance) notices.push('合同列有预付款，但付款条款写明收票后支付全款，请核对「预付款比例」。');
+  else if (fields.预付款比例 === '') notices.push('合同提及预付款或定金，请核对并选择「预付款比例」。');
 
   const details = [];
   if (items.length) details.push(`采购物料\n${items.join('\n')}`);

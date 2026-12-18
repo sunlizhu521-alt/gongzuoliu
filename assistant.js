@@ -53,6 +53,7 @@ let pollTimer;
 let actionVersion = 0;
 let activeStock;
 let selectedFiles = [];
+let selectionId;
 let fileIndex = -1;
 let batchActive = false;
 let batchClassification;
@@ -261,7 +262,7 @@ async function importContract(index, runAfterImport = false) {
   try {
     const data = await api('/api/import', {
       method: 'POST',
-      headers: { 'x-file-name': encodeURIComponent(file.name) },
+      headers: { 'x-file-name': encodeURIComponent(file.name), 'x-contract-selection': selectionId },
       body: file,
     });
     const conflicts = fillImported(data);
@@ -289,9 +290,13 @@ async function importContract(index, runAfterImport = false) {
   if (runAfterImport && hasFile && batchActive) runCurrent();
 }
 
+fileInput.addEventListener('click', () => {
+  if (!hasFile) fileInput.value = '';
+});
 fileInput.addEventListener('change', () => {
   if (busy || ongoingStates.has(state)) return;
   selectedFiles = [...fileInput.files];
+  selectionId = selectedFiles.length ? crypto.randomUUID() : undefined;
   batchActive = false;
   batchClassification = undefined;
   fileResults.clear();

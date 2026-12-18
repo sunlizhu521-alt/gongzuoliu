@@ -26,10 +26,12 @@ async function hashFile(path) {
 }
 
 export function draftReceipts(directory = localReceipts) {
-  async function receiptPath({ oaUrl, attachments, fields }) {
+  async function receiptPath({ oaUrl, attachments, fields, selectionId }) {
     const hashes = (await Promise.all(attachments.map(hashFile))).sort();
     const identity = hashes.length ? ['attachments', hashes] : ['fields', Object.entries(fields).sort()];
-    const key = createHash('sha256').update(JSON.stringify([new URL(oaUrl).origin, identity])).digest('hex');
+    const scope = [new URL(oaUrl).origin, identity];
+    if (selectionId !== undefined) scope.push(selectionId);
+    const key = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
     return join(directory, `${key}.json`);
   }
 

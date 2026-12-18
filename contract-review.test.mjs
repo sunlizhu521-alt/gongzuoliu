@@ -850,7 +850,7 @@ test('does not open a second form after a lost OA save acknowledgment even after
 async function openWizardFixture(t, api) {
   const context = await browser.newContext();
   t.after(() => context.close());
-  const origin = 'http://assistant.test';
+  const origin = 'http://localhost';
   const pages = {
     '/': await readFile(new URL('./assistant.html', import.meta.url)),
     '/assistant.js': await readFile(new URL('./assistant.js', import.meta.url)),
@@ -964,20 +964,22 @@ function batchFiles(filenames, amounts = []) {
   }));
 }
 
-test('one click saves the whole batch in order and keeps existing draft receipts', async t => {
+test('one click saves the whole batch in order and uses a fresh ID for each file selection', async t => {
   const filenames = ['同名测试合同.docx', '已有草稿的合同.docx', '同名测试合同.docx'];
   const amounts = ['42.00', '0.00', '88.00'];
   const documents = batchFiles(filenames, amounts);
   const receipts = ['78101', '76002', '78102'];
   const imports = [];
+  const selections = [];
   const saves = [];
   const operations = [];
   const wizard = await openWizardFixture(t, (path, request) => {
     if (path === '/api/import') {
       const index = imports.length;
       imports.push(request.postDataBuffer());
+      selections.push(request.headers()['x-contract-selection']);
       operations.push('import ' + index);
-      return { fields: { ...batchFields, 合计金额: amounts[index] } };
+      return { fields: { ...batchFields, 合计金额: amounts[index] ?? amounts[0] } };
     }
     if (path === '/api/run') {
       const index = saves.length;
@@ -1004,9 +1006,18 @@ test('one click saves the whole batch in order and keeps existing draft receipts
   await results.getByText('3. 同名测试合同.docx · 草稿记录 ID 78102', { exact: true }).waitFor();
   assert.deepEqual(operations, ['import 0', 'run 0', 'import 1', 'run 1', 'import 2', 'run 2']);
   assert.deepEqual(imports, documents.map(document => document.buffer));
+  assert.match(selections[0], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu);
+  assert.deepEqual(selections, documents.map(() => selections[0]));
   assert.deepEqual(saves.map(save => save.fields.合计金额), amounts);
   assert.deepEqual(await results.locator('li').allTextContents(), filenames.map((file, index) =>
     `${index + 1}. ${file} · 草稿记录 ID ${receipts[index]}`));
+
+  const nextImport = wizard.waitForResponse(response => new URL(response.url()).pathname === '/api/import');
+  await wizard.locator('#contract-file').setInputFiles(documents);
+  await (await nextImport).finished();
+  assert.equal(selections.length, 4);
+  assert.match(selections[3], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu);
+  assert.notEqual(selections[3], selections[0]);
 });
 
 test('uses the first chosen classification as batch defaults while reading each amount separately', async t => {
@@ -1269,7 +1280,7 @@ test('keeps the batch stopped after status polling fails even if a receipt arriv
   assert.match(await wizard.locator('#queue-status').textContent(), /第 1 \/ 2 份/);
 });
 
-test('batch saves new drafts once and leaves existing OA forms and submit untouched', async t => {
+test('batch skips historical receipts, reuses a same-selection receipt and only saves drafts', async t => {
   const app = await startMockDraftAssistant(t, {
     transform: html => html.replace('"stamp":["测试合同章"]', '"stamp":["测试合同章","测试签约主体-合同章"]'),
   });
@@ -1277,25 +1288,27 @@ test('batch saves new drafts once and leaves existing OA forms and submit untouc
     purchaseContractFile({
       filename, supplier: `测试供应商${index + 1}`, amount: ['42.00', '82.50', '0.00'][index],
       terms: '验收完成并收到发票后30个工作日内支付全部货款。',
-      stockNumber: index === 1 ? undefined : stockOaNumber, withMaterials: index !== 1,
+      stockNumber: stockOaNumber, withMaterials: true,
     }));
   assert.equal((await app.importContract(files[1])).status, 200);
   assert.equal((await app.run(stockOaNumber)).status, 200);
   assert.equal((await app.waitForState('saved')).requestId, '31001');
 
   const wizard = await app.openWizard();
-  await wizard.locator('#contract-file').setInputFiles(files);
+  const repeated = { ...files[1], name: '同批重复附件.docx' };
+  await wizard.locator('#contract-file').setInputFiles([files[0], files[1], repeated, files[2]]);
   await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
   await wizard.locator('#run').click();
   const results = wizard.locator('#queue-results');
-  await results.getByText('3. 末份测试合同.docx · 草稿记录 ID 31003', { exact: true }).waitFor({ timeout: 30000 });
+  await results.getByText('4. 末份测试合同.docx · 草稿记录 ID 31004', { exact: true }).waitFor({ timeout: 30000 });
   assert.deepEqual(await results.locator('li').allTextContents(), [
     '1. 首份测试合同.docx · 草稿记录 ID 31002',
-    '2. 已有草稿测试合同.docx · 草稿记录 ID 31001',
-    '3. 末份测试合同.docx · 草稿记录 ID 31003',
+    '2. 已有草稿测试合同.docx · 草稿记录 ID 31003',
+    '3. 同批重复附件.docx · 草稿记录 ID 31003',
+    '4. 末份测试合同.docx · 草稿记录 ID 31004',
   ]);
-  assert.equal(app.formCount(), 3);
-  for (const [requestId, file] of [[31001, files[1]], [31002, files[0]], [31003, files[2]]]) {
+  assert.equal(app.formCount(), 4);
+  for (const [requestId, file] of [[31001, files[1]], [31002, files[0]], [31003, files[1]], [31004, files[2]]]) {
     const form = app.context.pages().find(current => current.url().includes(`requestid=${requestId}`));
     assert.ok(form);
     assert.equal(await form.locator('#attachments a').textContent(), file.name);

@@ -61,6 +61,15 @@ function uploadName(request) {
   return name;
 }
 
+function uploadSelectionId(request) {
+  const selectionId = request.headers['x-contract-selection'];
+  if (selectionId === undefined) return undefined;
+  if (typeof selectionId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(selectionId)) {
+    throw new Error('合同选择记录无效，请重新选择文件。');
+  }
+  return selectionId.toLowerCase();
+}
+
 async function openReviewForm(context, oaUrl) {
   const origin = new URL(oaUrl).origin;
   const destination = new URL('/wui/index.html#/main/workflow/add?menuIds=1,12&menuPathIds=1,12', origin);
@@ -126,7 +135,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
     const message = existing ? `这份合同已有草稿记录 ${requestId}。请在 OA 复核。`
       : `草稿 ${requestId} 已保存。请在 OA 复核后提交。`;
     setStatus('saved', message, { requestId });
-    if (completedAttachment) await rm(dirname(completedAttachment), { recursive: true, force: true }).catch(() => {});
+    if (completedAttachment) await rm(dirname(completedAttachment.file), { recursive: true, force: true }).catch(() => {});
   }
 
   async function saveWhenReady(warnings = [], options) {
@@ -185,18 +194,19 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       importing = true;
       try {
         const name = uploadName(request);
+        const selectionId = uploadSelectionId(request);
         const bytes = await readBody(request, MAX_CONTRACT_BYTES);
         const report = await readPurchaseContract(name, bytes);
         const directory = await mkdtemp(join(workDirectory, 'contract-'));
         const file = join(directory, name);
         await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
         const prior = attachment;
-        attachment = file;
+        attachment = { file, selectionId };
         input = undefined;
         form = undefined;
         paymentReview = PAYMENT_FIELDS.filter(field => report.fields[field] === '');
         setStatus('idle', '核对资料后即可填写并保存草稿。');
-        if (prior) await rm(dirname(prior), { recursive: true, force: true }).catch(() => {});
+        if (prior) await rm(dirname(prior.file), { recursive: true, force: true }).catch(() => {});
         return sendJson(response, 200, report);
       } finally {
         importing = false;
@@ -209,7 +219,9 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       try {
         const data = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
         const oaUrl = parseOaUrl(data?.oaUrl);
-        const existing = await receipts.find({ oaUrl, attachments: [attachment], fields: {} });
+        const attachments = [attachment.file];
+        const { selectionId } = attachment;
+        const existing = await receipts.find({ oaUrl, attachments, fields: {}, selectionId });
         if (existing) {
           status.oaUrl = oaUrl;
           await showReceipt({ ...existing, existing: true });
@@ -228,7 +240,8 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
           const value = data.fields?.[field];
           if (typeof value !== 'string' || !value.trim()) throw new Error(`合同付款条款需核对，请选择「${field}」。`);
         }
-        input = await validateContractInput({ oaUrl, fields: data.fields, attachments: [attachment] }, workDirectory);
+        input = await validateContractInput({ oaUrl, fields: data.fields, attachments }, workDirectory);
+        input.selectionId = selectionId;
         setStockChoice(input, data.stockOa, input.fields[STOCK_FIELD]);
         input.fields.标题 = parse(input.attachments[0]).name;
         status.oaUrl = input.oaUrl;

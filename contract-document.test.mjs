@@ -266,6 +266,38 @@ test('付款无可确认选项时留空待核对，不误取未勾选的账期',
   }
 });
 
+test('保留明确的收票 30 天档位，预付款与收票后全额付款冲突时暂停预填比例', () => {
+  const payment = '双方验收完成并收到发票后 30 个工作日内，甲方向乙方支付全款。';
+  function parseWithAdvance(advance, clause = payment) {
+    return readPurchaseContract('示例采购合同.xlsx', excelContract([
+      ['账期', '□无账期 ☑有账期', '预付款比例', advance],
+      ['付款方式', clause],
+    ]));
+  }
+
+  const review = /列有预付款.*收票后支付全款/;
+  for (const advance of ['30%', '100%']) {
+    const conflicting = parseWithAdvance(advance);
+    assert.equal(conflicting.fields.采购合同账期, '有账期');
+    assert.equal(conflicting.fields.有账期, '票到30天');
+    assert.equal(conflicting.fields.预付款比例, '');
+    assert.ok(conflicting.fields.合同详情.includes(payment));
+    assert.ok(conflicting.notices.some(notice => review.test(notice)));
+  }
+
+  const consistent = parseWithAdvance('0%');
+  assert.equal(consistent.fields.有账期, '票到30天');
+  assert.equal(consistent.fields.预付款比例, '预付款0%（货到付款）');
+  assert.ok(!consistent.notices.some(notice => review.test(notice)));
+
+  for (const remainder of ['余款', '全款的70%']) {
+    const partial = parseWithAdvance('30%', payment.replace('全款', remainder));
+    assert.equal(partial.fields.有账期, '票到30天');
+    assert.equal(partial.fields.预付款比例, '预付款小于等于30%');
+    assert.ok(!partial.notices.some(notice => review.test(notice)));
+  }
+});
+
 test('明确先付款后发货可识别，否定的预付款比例不视为约定', () => {
   const read = terms => readPurchaseContract('示例合同.docx', wordContract(['付款方式：' + terms])).fields;
   const advance = read('甲方全额付款后，乙方发货。');

@@ -49,3 +49,26 @@ test('keeps a lost acknowledgment across restarts and releases only a verified p
   assert.deepEqual(await launch().save(input, () => assert.fail('unknown result should block retry')),
     { requestId: null, uncertain: true, existing: true });
 });
+
+test('an explicit new selection ignores historical receipts but protects retries in that selection', async t => {
+  const { directory, input, renamed } = await setup(t);
+  const receipts = draftReceipts(directory);
+  const firstSelection = { ...input, selectionId: '0e9a8fef-a3ac-43c4-991d-385b3c1893ea' };
+  const secondSelection = { ...input, selectionId: '5e13f847-ce32-4e0e-9c6a-ec50b7d43d75' };
+  await receipts.save(input, () => '12345');
+  assert.equal(await receipts.find(firstSelection), null);
+  assert.deepEqual(await receipts.save(firstSelection, () => '12346'),
+    { requestId: '12346', uncertain: false, existing: false });
+
+  const restarted = draftReceipts(directory);
+  const retriedFile = { ...firstSelection, attachments: [renamed] };
+  assert.deepEqual(await restarted.save(retriedFile, () => assert.fail('same selection should not save twice')),
+    { requestId: '12346', uncertain: false, existing: true });
+  assert.equal(await restarted.find(secondSelection), null);
+  await assert.rejects(restarted.save(secondSelection, () => { throw new Error('save confirmation lost'); }),
+    DraftSaveUncertainError);
+  assert.deepEqual(await draftReceipts(directory).save(secondSelection, () => assert.fail('uncertain save should block retry')),
+    { requestId: null, uncertain: true, existing: true });
+  assert.deepEqual(await restarted.find(input), { requestId: '12345', uncertain: false });
+  assert.deepEqual(await restarted.find(firstSelection), { requestId: '12346', uncertain: false });
+});
