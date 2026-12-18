@@ -162,8 +162,31 @@ export async function approveBrowser(code, settingsPath = configFile) {
   await writeFile(path, '', { flag: 'wx', mode: 0o600 });
 }
 
+function terminal(message) {
+  console.log(`[${new Date().toTimeString().slice(0, 8)}] ${message}`);
+}
+
+// Only pass fixed step descriptions and counts, never form values or OA errors.
+function trackStep(log, first) {
+  let timer;
+  function update(message) {
+    clearInterval(timer);
+    log(message);
+    const start = Date.now();
+    timer = setInterval(() => log(`本步已等待 ${Math.floor((Date.now() - start) / 1000)} 秒　${message}`), 15000);
+    timer.unref();
+  }
+  update(first);
+  return { update, stop: () => clearInterval(timer) };
+}
+
+const previewSteps = new Map([
+  ['/api/contract', '读取合同'], ['/api/invoice', '读取发票'],
+  ['/api/payable', '提取应付单号'], ['/api/bank', '匹配收款银行'],
+]);
+
 export async function startPaymentServer({
-  getContext, settingsPath = configFile, prepare = preparePayment,
+  getContext, settingsPath = configFile, prepare = preparePayment, log = () => {},
   findBank = lookupBank, parseContract = readContract, parsePayables = readPayables,
 } = {}) {
   const filenames = new Map([
@@ -182,6 +205,7 @@ export async function startPaymentServer({
   const settings = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
   let status = { state: 'idle', message: '', oaUrl: oaOrigin(settings?.oaUrl) };
   let accepting = false;
+  let sequence = 0;
   let origin;
   const attempted = new Set();
 
@@ -215,6 +239,15 @@ export async function startPaymentServer({
       return send(response, 403, { error: '请从本机助手操作。' });
     }
     if (request.method === 'GET' && request.url === '/api/status') return send(response, 200, status);
+    const preview = request.method === 'POST' && previewSteps.get(request.url);
+    if (preview) {
+      const step = trackStep(log, '正在' + preview + '…');
+      response.once('close', () => {
+        step.stop();
+        log(preview + (response.writableFinished && response.statusCode === 200
+          ? '完成，请在助手核对结果。' : '未完成，请查看助手提示。'));
+      });
+    }
     if (request.method === 'POST' && request.url === '/api/invoice') {
       const name = decodeURIComponent(request.headers['x-file-name'] ?? 'invoice.pdf');
       if (!INVOICE_EXTENSION.test(name) || /[/\\\u0000-\u001f]/u.test(name)) throw new Error('请核对发票格式。');
@@ -242,11 +275,17 @@ export async function startPaymentServer({
     if (!getContext) return send(response, 409, { error: '本窗口用于预览，请双击启动程序后打开 OA。' });
     if (accepting || status.state === 'running') return send(response, 409, { error: '正在处理上一单。' });
     accepting = true;
+    const task = ++sequence;
+    const report = message => log(`[第 ${task} 单] ${message}`);
+    const step = trackStep(report, '正在核对本单资料和上传条件。');
     try {
       const { invoiceFingerprints, ...input } = await parsePayment(request, findBank, parsePayables);
       if ([...invoiceFingerprints].some(key => attempted.has(key))) {
+        step.stop();
+        report('已处理过本单发票，已拦截重复运行。');
         return send(response, 409, { error: '本次启动已处理过其中的发票，请到 OA 核对票夹和付款单。' });
       }
+      step.update(`资料核对通过，普通附件 ${input.attachments.length} 份，其中发票 ${input.invoices.length} 张。`);
       status = { state: 'running', message: '正在打开 OA。若出现登录页，请在 OA 登录。', oaUrl: input.oaUrl };
       await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
         writeFile(settingsPath, JSON.stringify({ ...settings, oaUrl: input.oaUrl }), { mode: 0o600 })).catch(() => {});
@@ -257,20 +296,32 @@ export async function startPaymentServer({
           for (const key of invoiceFingerprints) attempted.add(key);
         };
         try {
-          const result = await prepare(await getContext(), input, (message, progress) => {
+          const result = await prepare(await getContext(), { ...input, onSubmission: report }, (message, progress) => {
             status.message = message;
             if (progress?.filesMayHaveBeenSent && !filesMayHaveBeenSent) markAttempt();
+            step.update(message);
           });
           if (!filesMayHaveBeenSent) markAttempt();
           status = { ...status, state: 'review', message: result.message, result };
+          if (result.scanVerified && result.attachmentNames && result.manual) {
+            report(`已核对 ${result.invoiceCount} 张发票和 ${result.attachmentNames.length} 份附件。助手列出 ${result.manual.length} 项待复核内容。`);
+          }
+          report('填表结束，助手未保存、未提交。等待你在 OA 核对并手动提交。');
         } catch (error) {
           const detail = error instanceof Error ? error.message.split('\n')[0] : '';
           const message = detail && !/Timeout|closed|Target page|net::/i.test(detail)
             ? detail : 'OA 页面未完成处理。请检查打开的 OA 表单和票夹。';
           status = { ...status, state: 'error', message, retryable: !filesMayHaveBeenSent };
+          report('填表中断，助手未提交。请查看助手和 OA 提示。' + (filesMayHaveBeenSent ? '资料可能已上传，请勿重复运行。' : ''));
+        } finally {
+          step.stop();
         }
       })();
       return send(response, 202, status);
+    } catch (error) {
+      step.stop();
+      report('资料未通过核对，未进入 OA。请查看助手提示。');
+      throw error;
     } finally {
       accepting = false;
     }
@@ -352,26 +403,30 @@ async function main() {
     return;
   }
   if (process.argv.includes('--preview')) {
-    const server = await startPaymentServer();
+    const server = await startPaymentServer({ log: terminal });
     console.log(server.url);
+    terminal('本机预览已就绪，请选择本次资料。预览不会打开 OA。');
     process.once('SIGINT', () => void server.close());
     return;
   }
+  terminal('正在启动对公付款助手和专用浏览器。');
   const context = await openPaymentContext();
   const closed = once(context, 'close');
   let server;
   try {
-    server = await startPaymentServer({ getContext: () => context });
+    server = await startPaymentServer({ getContext: () => context, log: terminal });
     console.log('本机助手地址', new URL(server.url).origin);
     console.log('若 OA 需要登录，请在专用浏览器中登录。可在浏览器提示时选择保存密码。');
     const page = context.pages().find(p => p.url() === 'about:blank') ?? await context.newPage();
     await page.goto(server.url);
+    terminal('已启动新任务，请选择本次未提交的资料文件夹。运行中请保留此终端。');
     page.once('close', () => { if (!context.pages().length) void context.close(); });
     process.once('SIGINT', () => void context.close());
     await closed;
   } finally {
     await context.close();
     await server?.close();
+    terminal('本次工作流已结束。');
   }
 }
 

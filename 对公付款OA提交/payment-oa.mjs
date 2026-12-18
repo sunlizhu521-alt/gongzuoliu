@@ -323,7 +323,7 @@ async function chooseDate(page, date) {
   if (!chosen.length || !chosen.every(value => canonicalDate(value) === date)) throw new Error('请核对 OA 显示的日期');
 }
 
-async function fillFields(page, origin, fields, hasInvoices) {
+async function fillFields(page, origin, fields, hasInvoices, progress) {
   const filled = [];
   const manual = [];
   async function tryFill(label, action) {
@@ -369,6 +369,7 @@ async function fillFields(page, origin, fields, hasInvoices) {
     } else manual.push('汇率：先核对币种再填写');
   }
   if (fields.bankName || fields.bankAccount) {
+    progress('正在填写并回读收款银行和账号。');
     if (!filled.includes('收款单位') || !fields.bankName || !fields.bankAccount) {
       throw new Error('未确认收款单位或银行信息，已暂停上传。请在 OA 核对。');
     }
@@ -433,7 +434,7 @@ async function uploadAttachments(page, origin, attachments, beforeSend) {
   for (const file of attachments) {
     await assertNewForm(page, origin);
     const message = `未确认附件「${file.name}」上传结果，请在当前 OA 表单核对。`;
-    if (!names.length) beforeSend();
+    beforeSend(names.length + 1);
     await input.setInputFiles(file, { timeout: CONTROL_TIMEOUT }).catch(() => { throw new Error(message); });
     await requireOne(attachmentLink(file.name), message, 30000);
     names.push(file.name);
@@ -552,7 +553,75 @@ async function fillDetails(page, origin, fields, expected, payable, filled, manu
   }
 }
 
-export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable },
+// Observe only this form after filling. Saving a draft also assigns a request
+// ID, so neither a URL change nor a closed tab is a successful submission.
+async function watchSubmission(page, report) {
+  const form = page.url();
+  let state = 'review';
+  const messages = {
+    pending: '检测到手动点击提交，正在等待 OA 回执。',
+    success: '提交成功，已收到本单 OA 提交成功回执。',
+    failure: '提交失败，请查看 OA 提示。助手不会自动重试。',
+    unknown: '本单提交结果未能确认，请在 OA「我的请求」核对，勿重复提交。',
+  };
+  function finish() {
+    page.off('framenavigated', navigated);
+    page.off('close', finish);
+    if (state === 'review') report('表单已关闭或切换，未检测到手动提交。');
+    if (state === 'pending') report(messages.unknown);
+    state = 'closed';
+  }
+  function navigated(frame) {
+    if (frame === page.mainFrame()) finish();
+  }
+  await page.exposeBinding('__paymentSubmission', ({ frame }, event) => {
+    if (state === 'closed' || frame !== page.mainFrame() || page.url() !== form || typeof event !== 'string' ||
+        !Object.hasOwn(messages, event) || (event !== 'pending' && state !== 'pending')) return;
+    state = event;
+    report(messages[event]);
+    if (state === 'success') finish();
+  });
+  await page.evaluate(url => {
+    const notices = () => [...document.querySelectorAll(
+      '.ant-message-notice-content,.ant-message-custom-content,.ant-message-success,.ant-message-error,.ant-notification-notice-message,' +
+      '.ant-notification-notice-description,.ant-modal-confirm-title,.ant-modal-confirm-content,[role="alert"],[role="status"]'
+    )].filter(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+    const text = el => (el.innerText || '').replace(/\s+/gu, '');
+    let timer;
+    let observer;
+    function stop() {
+      clearTimeout(timer);
+      observer?.disconnect();
+    }
+    function emit(state) {
+      if (location.href === url) void window.__paymentSubmission(state).catch(() => {});
+    }
+    function clicked(event) {
+      if (!event.isTrusted || location.href !== url) return;
+      const button = event.target.closest('button,[role="button"],input[type="submit"],a');
+      if (!button || (button.matches('input') ? button.value : text(button)) !== '提交') return;
+      stop();
+      const before = new Map(notices().map(el => [el, text(el)]));
+      emit('pending');
+      observer = new MutationObserver(() => {
+        const fresh = notices().map(el => before.get(el) === text(el) ? '' : text(el));
+        const ok = fresh.some(s => /^(?:流程|请求|申请|对公付款申请流程)?提交成功[!！。]?$/.test(s));
+        const failed = fresh.some(s => /^(?:流程|请求|申请|对公付款申请流程)?提交失败(?:$|[!！。，,：:])/.test(s));
+        if (!ok && !failed) return;
+        stop();
+        if (ok && !failed) document.removeEventListener('click', clicked, true);
+        emit(ok && failed ? 'unknown' : ok ? 'success' : 'failure');
+      });
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      timer = setTimeout(() => { stop(); emit('unknown'); }, 60000);
+    }
+    document.addEventListener('click', clicked, true);
+  }, form);
+  page.on('framenavigated', navigated);
+  page.once('close', finish);
+}
+
+export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable, onSubmission },
     onProgress = () => {}, findExpense = lookupExpense) {
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
@@ -571,10 +640,11 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   progress('正在打开对公付款申请流程。若出现登录页，请在 5 分钟内登录 OA，登录后自动继续。');
   const page = await openPaymentForm(context, url.origin);
   progress('正在填写已核验的 OA 字段。');
-  const { filled, manual } = await fillFields(page, url.origin, fields, invoices.length > 0);
+  const { filled, manual } = await fillFields(page, url.origin, fields, invoices.length > 0, progress);
   if (!filled.includes('费用类型')) throw new Error('费用类型未确认为「货品采购付款」，请在当前 OA 表单核对。');
   const attachmentNames = await uploadAttachments(page, url.origin, attachments,
-    () => beforeSend('正在上传普通附件。'));
+    index => beforeSend(`正在上传普通附件 ${index}/${attachments.length}。`));
+  if (attachmentNames.length) progress(`已在 OA 核对 ${attachmentNames.length} 份普通附件。`);
   let imported = 0;
   const invoiceReceipts = [];
   if (invoices.length) {
@@ -582,11 +652,12 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
     const expected = await startInvoiceScan(page, url.origin, invoices, invoiceDetails, fields.payee,
       count => {
         imported = count;
-        beforeSend('正在将缺少的发票交给 OA 发票扫描识别。');
+        beforeSend(`正在将缺少的 ${count} 张发票交给 OA 发票扫描识别。`);
       }, progress);
     invoiceReceipts.push(`新录入 ${imported} 张，引用已有 ${expected.size - imported} 张`);
     for (const [number, amount] of expected) invoiceReceipts.push(`尾号 ${number.slice(-5)}，${formatCents(amount)} 元`);
     filled.push('发票扫描与勾选');
+    progress('正在核对应付单号、费用归属和分摊金额。');
     await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense);
   }
   await assertNewForm(page, url.origin);
@@ -595,6 +666,9 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   await page.locator('.wf-req-form-scroll, .excelDetailContent').evaluateAll(nodes =>
     nodes.forEach(node => node.scrollTo(0, 0)));
   await page.bringToFront();
+  if (onSubmission) {
+    await watchSubmission(page, onSubmission).catch(() => onSubmission('无法监听提交回执，请在 OA 核对最终结果。'));
+  }
   return {
     filled, manual, attachmentNames, scanStarted: invoices.length > 0,
     scanVerified: invoices.length > 0, invoiceCount: invoices.length, invoiceReceipts,

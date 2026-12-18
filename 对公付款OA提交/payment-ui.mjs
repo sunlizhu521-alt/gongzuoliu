@@ -155,11 +155,6 @@ function updatePayable() {
   $('payable-hint').classList.toggle('issue', !result.number);
 }
 
-function isHistorical(group) {
-  return group.historic || group.files.some(({ file, path }) => [path, file.webkitRelativePath].some(value =>
-    (value || '').split('/').slice(0, -1).some(part => /^已提交oa$/iu.test(part.normalize('NFKC').replace(/\s+/gu, '')))));
-}
-
 function uploadProblems(entries) {
   const invoices = entries.filter(item => item.kind === 'invoice');
   const numbers = invoices.map(item => item.invoice?.number).filter(Boolean);
@@ -188,7 +183,7 @@ function syncControls() {
   $('bankAccount').setCustomValidity(account && (!/^\d+$/.test(account) || !/[1-9]/.test(account)) ? '请核对账号，填写完整数字。' : '');
   const bankReady = !lookingUp && !awaitingChoice && $('bankName').value.trim() && /^\d+$/.test(account) && /[1-9]/.test(account)
     && (!manualBank || bankChecked.checked);
-  confirmed.disabled = details.disabled || active.historical || !bankReady || uploadProblems(eligibleEntries()).length > 0
+  confirmed.disabled = details.disabled || !bankReady || uploadProblems(eligibleEntries()).length > 0
     || Boolean(fileRows.querySelector('[data-edited]'));
   run.disabled = confirmed.disabled || !confirmed.checked;
   for (const control of fileRows.querySelectorAll('input,select,button')) {
@@ -377,7 +372,6 @@ async function analyse(draft) {
     const eligible = eligibleEntries();
     const invoices = eligible.filter(item => item.kind === 'invoice');
     const notices = [...report.warnings, ...uploadProblems(eligible)];
-    if (draft.historical) notices.unshift('所选路径包含「已提交OA」，本组仅可核对。');
     const duplicates = report.files.length - eligible.length;
     const count = `纳入 ${eligible.length} 件资料，其中 ${invoices.length} 张发票、${eligible.filter(item => item.kind === 'contract').length} 份合同`;
     setSummary(duplicates ? `${count}，跳过 ${duplicates} 件重复资料。` : `${count}。`, notices);
@@ -419,7 +413,8 @@ function openGroup(index) {
   } else {
     fileRows.replaceChildren();
     fileTable.hidden = true;
-    setSummary('没有找到可用的资料文件。');
+    setStatus(states.idle, 'idle');
+    setSummary('没有找到可用资料，已跳过「已提交OA」等已提交目录。请选择本次未提交的资料。');
     syncControls();
   }
 }
@@ -427,7 +422,7 @@ function openGroup(index) {
 folder.addEventListener('change', () => {
   const selected = groupFiles([...folder.files]);
   drafts = selected.map(group => ({
-    group, historical: isHistorical(group), excluded: new Set(), overrides: new Map(), edits: new Map(),
+    group, excluded: new Set(), overrides: new Map(), edits: new Map(),
     values: { currency: '人民币', exchangeRate: '1' }, suggestions: {},
   }));
   active = null;
@@ -534,4 +529,5 @@ async function connectBrowser() {
   });
 }
 
+form.reset();
 void connectBrowser();

@@ -72,26 +72,35 @@ test('应付单按文件自然顺序、工作表和表头顺序连接，单据�
   assert.equal(matchPayables(docs, [invoice], '其它单位').number, '');
 });
 
-test('groups archived supplier folders, keeps one exact copy, and sums only identified invoices', async () => {
+test('过滤已提交资料后再分组，同个供应商目录里的新合同保留', () => {
+  const old = ['已提交OA/甲/合同.pdf', '11月/已提交 ＯＡ/乙/发票.pdf',
+    '11月/甲/已提交/合同.pdf', 'OA已提交/甲/对账单.xls', '11月/已提交oa-归档/应付单.xls'];
+  assert.deepEqual(groupFiles(old.map(path => localFile(path))), []);
+  const current = localFile('11月/甲/合同.pdf');
+  const groups = groupFiles([...old.map(path => localFile(path)), current]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].files.map(item => item.file), [current]);
+});
+
+test('groups new supplier folders, keeps one exact copy, and sums only identified invoices', async () => {
   const files = [
-    localFile('已提交OA/甲/发票-1.pdf'),
-    localFile('已提交OA/甲/发票-2.pdf'),
-    localFile('已提交OA/甲/合同 (1).pdf', 'same contract'),
-    localFile('已提交OA/甲/合同.pdf', 'same contract'),
-    localFile('已提交OA/甲/套打_采购入库单.XLS'),
-    localFile('已提交OA/乙/对账单.xlsx'),
-    localFile('已提交OA/乙/~$对账单.xlsx'),
+    localFile('待处理/甲/发票-1.pdf'),
+    localFile('待处理/甲/发票-2.pdf'),
+    localFile('待处理/甲/合同 (1).pdf', 'same contract'),
+    localFile('待处理/甲/合同.pdf', 'same contract'),
+    localFile('待处理/甲/套打_采购入库单.XLS'),
+    localFile('待处理/乙/对账单.xlsx'),
+    localFile('待处理/乙/~$对账单.xlsx'),
   ];
   const groups = groupFiles(files);
   const group = groups.find(value => value.name === '甲');
   assert.equal(groups.length, 2);
-  assert.ok(groups.every(value => value.historic));
   assert.equal(groups.find(value => value.name === '乙').files.length, 1);
   const read = async file => ({ number: file.name, grossCents: file.name.includes('1') ? 10 : 20, seller: '示例公司' });
   const report = await inspectGroup(group, read);
   assert.equal(formatCents(report.grossCents), '0.30');
   assert.equal(report.seller, '示例公司');
-  assert.equal(report.files.find(item => item.file.name === '合同 (1).pdf').duplicateOf, '已提交OA/甲/合同.pdf');
+  assert.equal(report.files.find(item => item.file.name === '合同 (1).pdf').duplicateOf, '待处理/甲/合同.pdf');
   assert.ok(report.files.some(item => item.kind === 'receipt'));
 
   const repeated = await inspectGroup(group, async () => ({ number: 'same', grossCents: 10 }));
@@ -187,8 +196,9 @@ test('local server requires confirmation, prepares both invoice destinations and
   const processing = new Promise(resolve => { finish = resolve; });
   const bank = { bankName: '示例银行甲支行', bankAccount: '00012345678901234567', bankCode: '000000000001' };
   let options = [bank];
+  const logs = [];
   const server = await startPaymentServer({
-    getContext: () => ({}), settingsPath,
+    getContext: () => ({}), settingsPath, log: line => logs.push(line),
     findBank: async payee => ({ options: payee === '示例供方' ? options : [], warnings: [] }),
     parseContract: async (bytes, name) => {
       assert.equal(bytes.toString(), 'data');
@@ -209,9 +219,11 @@ test('local server requires confirmation, prepares both invoice destinations and
   assert.equal((await fetch(url.origin)).status, 200);
   const post = (path, body, extra = {}) => fetch(url.origin + '/api/' + path, { method: 'POST', headers: { ...headers, ...extra }, body });
   assert.equal((await fetch(url.origin + '/api/bank', { method: 'POST', body: '示例供方' })).status, 403);
+  assert.deepEqual(logs, []);
   assert.deepEqual((await (await post('bank', '示例供方')).json()).options, [bank]);
   assert.equal((await post('contract', 'data', { 'x-file-name': 'test.txt' })).status, 400);
   assert.deepEqual(await (await post('contract', 'data', { 'x-file-name': encodeURIComponent('样本.pdf') })).json(), sample);
+  assert.match(logs.join('\n'), /匹配收款银行.*\n.*匹配收款银行.*\n.*读取合同.*\n.*读取合同未完成.*\n.*读取合同.*\n.*读取合同完成/);
 
   function send(overrides = {}) {
     const body = new FormData();
@@ -237,6 +249,10 @@ test('local server requires confirmation, prepares both invoice destinations and
   assert.equal((await send()).status, 400);
   options = [bank];
   assert.equal((await send()).status, 202);
+  assert.match(logs.at(-1), /模拟扫描/);
+  const count = logs.length;
+  await fetch(url.origin + '/api/status', { headers });
+  assert.equal(logs.length, count);
   assert.equal((await send()).status, 409);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].fields.currency, '人民币');
@@ -253,7 +269,10 @@ test('local server requires confirmation, prepares both invoice destinations and
     if (status.state === 'review') break;
     await delay(10);
   }
+  assert.match(logs.at(-1), /未保存、未提交/);
   const repeat = await send();
   assert.equal(repeat.status, 409);
   assert.match((await repeat.json()).error, /已处理过/);
+  assert.match(logs.at(-1), /已处理过/);
+  assert.doesNotMatch(logs.join('\n'), /示例供方|00012345|样本\.pdf|合同\.pdf|发票\.xml|password|SAMPLE01/);
 });

@@ -12,12 +12,14 @@ test('folder preview, contract edits, account choices and confirmation stay with
   const primary = { bankName: '样本甲支行', bankAccount: '000012345678901234567', bankCode: '123456789012' };
   const other = { bankName: '样本乙支行', bankAccount: '000712345678901234567', bankCode: '987654321012' };
   const calls = [];
+  const output = [];
   const server = await startPaymentServer({
+    log: line => output.push(line),
     settingsPath: join(dir, 'settings.json'), getContext: () => ({}),
     parsePayables: async () => [{ number: 'AP00042/AP00050', supplier: '乙', grossCents: 2100 }],
     prepare: async (_, input) => {
       calls.push(input);
-      return { scanVerified: true, invoiceCount: 1, message: '已核对' };
+      return { scanVerified: true, invoiceCount: 1, attachmentNames: input.attachments.map(f => f.name), manual: [], message: '已核对' };
     },
     findBank: async payee => ({
       options: payee === '甲' ? [primary] : payee === '乙' ? [primary, other] : [],
@@ -53,6 +55,11 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(calls.length, 0);
   const at = id => page.locator('#' + id);
   const wait = (id, value) => page.waitForFunction(([id, expected]) => document.getElementById(id).value === expected, [id, value]);
+  const previews = [];
+  page.on('request', req => {
+    const path = new URL(req.url()).pathname;
+    if (/^\/api\/(invoice|payable|contract|bank)$/.test(path)) previews.push(path);
+  });
   const load = async name => {
     const folder = join(dir, name);
     await mkdir(folder);
@@ -60,13 +67,15 @@ test('folder preview, contract edits, account choices and confirmation stay with
     await writeFile(join(folder, '套打_应付单_示例.XLS'), 'sample AP');
     await writeFile(join(folder, '发票.xml'), '<Invoice><InvoiceDate>2026-12-09</InvoiceDate></Invoice>');
     await at('folder').setInputFiles(folder);
-    await wait('order', 'SAMPLE20261201');
   };
   await load('已提交OA');
-  await at('payee').fill('甲');
-  await wait('bankAccount', primary.bankAccount);
+  await page.getByText(/已跳过「已提交OA」/).waitFor();
+  assert.equal(await at('order').inputValue(), '');
+  assert.equal(await at('groups').locator('option').count(), 0);
+  assert.deepEqual(previews, []);
   assert.ok(await at('confirmed').isDisabled());
   await load('待处理');
+  await wait('order', 'SAMPLE20261201');
   await wait('payable-number', 'AP00042/AP00050');
   await wait('prepayment', '否');
   assert.ok(await at('payable-number').evaluate(e => e.readOnly));
@@ -124,6 +133,10 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await second.reload();
   await second.getByText(/已勾选并核对 1 张发票/).waitFor();
   assert.equal(calls.length, 1);
+  assert.match(output.at(-2), /已核对 1 张发票和 2 份附件/);
+  assert.match(output.at(-1), /等待你在 OA 核对并手动提交/);
+  calls[0].onSubmission('提交成功，已收到本单 OA 提交成功回执。');
+  assert.match(output.at(-1), /^\[第 1 单\] 提交成功/);
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
   assert.equal(calls[0].fields.bankCode, other.bankCode);
   assert.equal(calls[0].fields.payee, '乙');
@@ -134,5 +147,15 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(calls[0].payable.display, 'AP00042/AP00050');
   assert.equal(calls[0].payable.number, '');
   assert.deepEqual(calls[0].attachments.map(file => file.name), ['合同.pdf', '发票.xml']);
+  const next = await startPaymentServer({ settingsPath: join(dir, 'settings.json'), getContext: () => ({}) });
+  t.after(() => next.close());
+  const previousReads = previews.length;
+  await page.goto(next.url);
+  await at('folder').waitFor();
+  assert.equal(await at('folder').inputValue(), '');
+  for (const id of ['order', 'contractAmount', 'notes', 'payee', 'bankAccount']) assert.equal(await at(id).inputValue(), '');
+  assert.equal(await at('confirmed').isChecked(), false);
+  assert.equal(await at('result').isHidden(), true);
+  assert.equal(previews.length, previousReads);
   assert.deepEqual(errors, []);
 });

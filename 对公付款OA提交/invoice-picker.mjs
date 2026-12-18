@@ -74,7 +74,7 @@ function recognitionFailed(text) {
   return /失败|错误|异常|不支持|重复|已存在|已报销|已使用|不通过|未通过|作废|无法识别|未识别|已录入过/.test(normalized);
 }
 
-async function recognition({ frame, invoices, invoiceDetails, checkPicker }) {
+async function recognition({ frame, invoices, invoiceDetails, checkPicker, progress }) {
   let readyText = '';
   const result = await waitUntil(async () => {
     await checkPicker();
@@ -139,6 +139,7 @@ async function recognition({ frame, invoices, invoiceDetails, checkPicker }) {
   }
   await checkPicker();
   if (await result.scope.innerText({ timeout }) !== result.text) throw new Error('票夹识别结果已变化，请核对。');
+  progress('发票识别结果已核对，正在点击识别窗口的「确定」。');
   await result.button.click({ timeout });
   await waitUntil(async () => {
     await checkPicker();
@@ -328,7 +329,7 @@ async function lookup({ frame, checkPicker, payee, invoices }, item, afterImport
   }, '未能确认票夹完整票号搜索结果，请人工核对，勿重复上传。', afterImport ? 15000 : timeout);
 }
 
-async function selectTickets({ frame, checkPicker, invoiceDetails, payee }, expected, searched) {
+async function selectTickets({ frame, checkPicker, invoiceDetails, payee, progress }, expected, searched) {
   const selected = new Set();
   const resolved = new Map();
   const amounts = new Set(expected.values());
@@ -415,6 +416,7 @@ async function selectTickets({ frame, checkPicker, invoiceDetails, payee }, expe
   await checkPicker();
   const button = confirm(frame);
   if (await button.count() !== 1 || await frame.getByRole('dialog').count()) throw new Error('无法确认唯一的票夹确定按钮。');
+  progress(`已核对勾选的 ${expected.size} 张发票及总金额，正在确认引用。`);
   await button.click({ timeout });
 }
 
@@ -461,6 +463,7 @@ export async function completeInvoiceScan(context) {
     const item = invoiceDetails[index];
     if (item?.seller && payee && compact(item.seller) !== compact(payee)) throw new Error('发票销方与收款单位不一致。');
     if (searchable && item?.number) {
+      context.progress(`正在票夹查找本单发票 ${index + 1}/${invoices.length}。`);
       const result = await lookup(context, item);
       if (!result.absent) {
         if (result.searched) searched.set(item.number, result.searched);
@@ -481,6 +484,7 @@ export async function completeInvoiceScan(context) {
   if (missing.length) {
     await context.checkPicker();
     await context.upload(missing);
+    context.progress('正在等待票夹识别和查验结果。');
     const { expected: added, verifiedCard } = await recognition({ ...context, invoices: missing, invoiceDetails: details });
     for (const [number, amount] of added) {
       if (expected.has(number)) throw new Error('新识别发票与已有发票号码重复。');

@@ -19,12 +19,14 @@ export function groupFiles(files) {
   const groups = new Map();
   for (const file of files) {
     const path = file.webkitRelativePath || file.name;
-    const parts = path.split('/');
+    const parts = path.split(/[\\/]/u);
     if (parts.some(part => !part || /^[.~]/u.test(part))) continue;
+    // Only inspect path metadata here. Never hash, OCR or upload archived files.
+    if (parts.some(part => /^(?:已提交(?:oa)?|oa已提交)(?:$|[-_（(.])/iu.test(
+      part.normalize('NFKC').replace(/\s+/gu, '')))) continue;
     const name = parts.length > 2 ? parts[1] : parts.length === 2 ? parts[0] : '付款资料';
-    if (!groups.has(name)) groups.set(name, { name, files: [], historic: false });
+    if (!groups.has(name)) groups.set(name, { name, files: [] });
     const group = groups.get(name);
-    group.historic ||= parts.slice(0, -1).includes('已提交OA');
     group.files.push({ file, path, kind: classify(file.name) });
   }
   return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));

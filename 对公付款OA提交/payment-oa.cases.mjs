@@ -375,9 +375,62 @@ test('fills verified controls, uploads ordinary attachments, and verifies only t
   assert.equal(await form.evaluate(() => window.uploadOverlap || window.scanOpenedDuringUpload), false);
   assert.ok(result.manual.includes('合同/订单号：已有其他内容，原值已保留'));
   assert.ok(statuses.some(({ message }) => message.includes('发票扫描')));
-  assert.deepEqual(statuses.map(({ filesMayHaveBeenSent }) => filesMayHaveBeenSent), [false, false, true, true, true, true, true]);
+  const firstUpload = statuses.findIndex(s => s.message.includes('普通附件 1/4'));
+  assert.ok(firstUpload > 0);
+  assert.ok(statuses.every((s, i) => s.filesMayHaveBeenSent === (i >= firstUpload)));
+  const steps = statuses.map(s => s.message).join(' ');
+  assert.match(steps, /回读收款银行.*普通附件 4\/4.*识别和查验.*识别窗口.*确认引用.*分摊金额/);
+  assert.doesNotMatch(steps, /\.pdf|000123456|111111111111/);
   assert.deepEqual(result.attachmentNames, ['合同.pdf', '入库单.pdf', '发票1.pdf', '发票2.pdf']);
   assert.equal(result.scanStarted, true);
+});
+
+test('仅本单手动提交后的新增明确回执有效，忽略旧提示、保存与通用成功，允许手动纠错', async t => {
+  const context = await scenario(t);
+  const events = [];
+  await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [], onSubmission: s => events.push(s) });
+  const page = context.pages().find(p => p.url().includes('static4form/'));
+  const toast = text => page.evaluate(value => {
+    const el = document.createElement('div');
+    el.className = 'ant-message-notice-content';
+    el.textContent = value;
+    document.body.append(el);
+  }, text);
+  assert.deepEqual(await page.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  await page.locator('#save').click();
+  await toast('流程提交成功！');
+  await page.evaluate(() => document.querySelector('#submit').click());
+  assert.deepEqual(events, []);
+  await page.locator('#submit').click();
+  await toast('保存成功');
+  await toast('操作成功');
+  await toast('附件提交成功');
+  assert.equal(events.length, 1);
+  assert.match(events[0], /等待 OA 回执/);
+  await toast('提交失败：缺少必填项');
+  await page.locator('#submit').click();
+  await toast('流程提交成功！');
+  await page.close();
+  assert.equal(events.length, 4);
+  assert.match(events[1], /^提交失败/);
+  assert.match(events[3], /^提交成功/);
+});
+
+test('手动点击后无回执，超时或跳转到带 requestid 的页面都不能判成功', async t => {
+  const context = await scenario(t);
+  const events = [];
+  await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [], onSubmission: s => events.push(s) });
+  const page = context.pages().find(p => p.url().includes('static4form/'));
+  await page.clock.install();
+  await page.locator('#submit').click();
+  await page.clock.fastForward(61000);
+  await page.locator('#submit').click();
+  await page.evaluate(() => { location.hash = '/main/workflow/req?requestid=123'; });
+  await page.close();
+  assert.equal(events.length, 4);
+  assert.match(events[1], /未能确认/);
+  assert.match(events[3], /未能确认/);
+  assert.doesNotMatch(events.join(''), /提交成功/);
 });
 
 test('fills and verifies the computed payment date across the year boundary', async t => {
@@ -423,7 +476,7 @@ test('stops at a conflicting ordinary attachment and keeps the original', async 
   const form = context.pages().find(page => page.url().includes('static4form/'));
   assert.equal(await form.locator('.wea-upload-list').textContent(), '合同.pdf');
   assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
-  assert.deepEqual(transferFlags, [false, false]);
+  assert.deepEqual(transferFlags, [false, false, false]);
 });
 
 test('rejects a foreign scanner and leaves invoice files untouched', async t => {
@@ -437,7 +490,7 @@ test('rejects a foreign scanner and leaves invoice files untouched', async t => 
   const frame = form.frames().find(frame => frame.url().endsWith('/corpInvoice/'));
   assert.deepEqual(await frame.evaluate(() => window.scans), []);
   assert.equal(await frame.locator('input[type=file]').evaluate(input => input.files.length), 0);
-  assert.deepEqual(transferFlags, [false, false, false]);
+  assert.deepEqual(transferFlags, [false, false, false, false]);
 });
 
 test('searches exact bank names, differentiates bank codes, preserves other rates', async t => {
