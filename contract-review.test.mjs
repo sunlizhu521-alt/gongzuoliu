@@ -941,3 +941,100 @@ test('ignores a late status reply from the previous contract after importing ano
   assert.equal(await wizard.locator('#amount').inputValue(), '88.00');
   assert.equal(await wizard.locator('#amount').isEnabled(), true);
 });
+
+test('queues multiple files in selection order and reviews each before saving its own draft', async t => {
+  const filenames = ['同名测试合同.docx', '同名测试合同.docx'];
+  const amounts = ['42.00', '88.00'];
+  const documents = filenames.map((filename, index) => purchaseContractFile({
+    filename, amount: amounts[index], supplier: `测试供应商${index + 1}`, terms: '',
+  }));
+  const imports = [];
+  const saves = [];
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/import') {
+      const index = imports.length;
+      imports.push(request.postDataBuffer());
+      return { fields: { ...scenarioFields, 合计金额: amounts[index] } };
+    }
+    if (path === '/api/run') {
+      saves.push(request.postDataJSON());
+      return { state: 'saved', requestId: String(78101 + saves.length - 1) };
+    }
+    return { state: 'idle', oaUrl };
+  });
+
+  await wizard.locator('#contract-file').setInputFiles(documents);
+  const status = wizard.locator('#queue-status');
+  const results = wizard.locator('#queue-results');
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  assert.match(await status.textContent(), /第 1 \/ 2 份/);
+  assert.deepEqual(imports, [documents[0].buffer]);
+  assert.deepEqual(saves, []);
+  assert.equal(await wizard.locator('#amount').inputValue(), amounts[0]);
+
+  await wizard.locator('#stock-oa-status').selectOption('no');
+  await wizard.getByRole('button', { name: '填表并保存' }).click();
+  await wizard.locator('#request-id').filter({ hasText: '78101' }).waitFor();
+  assert.deepEqual(await results.locator('li').allTextContents(), ['1. 同名测试合同.docx · 草稿记录 ID 78101']);
+
+  await wizard.getByRole('button', { name: '继续处理下一份' }).click();
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  assert.match(await status.textContent(), /第 2 \/ 2 份/);
+  assert.deepEqual(imports, documents.map(document => document.buffer));
+  assert.equal(saves.length, 1);
+  assert.equal(await wizard.locator('#amount').inputValue(), amounts[1]);
+  assert.equal(await wizard.locator('#stock-oa-status').inputValue(), '');
+
+  await wizard.locator('#stock-oa-status').selectOption('no');
+  await wizard.getByRole('button', { name: '填表并保存' }).click();
+  await wizard.locator('#request-id').filter({ hasText: '78102' }).waitFor();
+  assert.deepEqual(saves.map(save => save.fields.合计金额), amounts);
+  assert.deepEqual(await results.locator('li').allTextContents(), [
+    '1. 同名测试合同.docx · 草稿记录 ID 78101',
+    '2. 同名测试合同.docx · 草稿记录 ID 78102',
+  ]);
+});
+
+test('stops the queue on uncertain save or import failure until the user chooses to continue', async t => {
+  const filenames = ['待核对回执.docx', '导入失败.docx', '后续文件.docx'];
+  const imports = [];
+  let saveAttempts = 0;
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/import') {
+      const name = decodeURIComponent(request.headers()['x-file-name']);
+      imports.push(name);
+      if (name === filenames[1]) return { error: '无法解析此合同' };
+      return { fields: scenarioFields };
+    }
+    if (path === '/api/run') {
+      saveAttempts += 1;
+      return { state: 'save-uncertain', message: '保存结果待确认。' };
+    }
+    return { state: 'idle', oaUrl };
+  });
+  const documents = filenames.map(filename => purchaseContractFile({
+    filename, supplier: '测试供应商', amount: '10.00', terms: '',
+  }));
+  const run = wizard.getByRole('button', { name: '填表并保存' });
+  await wizard.locator('#contract-file').setInputFiles(documents);
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  await wizard.locator('#stock-oa-status').selectOption('no');
+  await run.click();
+  const continueAfterUncertain = wizard.getByRole('button', { name: '处理队列中的下一份' });
+  await continueAfterUncertain.waitFor();
+  assert.deepEqual(imports, filenames.slice(0, 1));
+  assert.equal(await run.isVisible(), false);
+
+  await continueAfterUncertain.click();
+  await wizard.getByText('无法解析此合同').waitFor();
+  assert.deepEqual(imports, filenames.slice(0, 2));
+  assert.equal(saveAttempts, 1);
+  await wizard.getByRole('button', { name: '跳过此文件，继续下一份' }).click();
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  assert.deepEqual(imports, filenames);
+  assert.equal(saveAttempts, 1);
+  assert.deepEqual(await wizard.locator('#queue-results li').allTextContents(), [
+    '1. 待核对回执.docx · 保存结果待核对',
+    '2. 导入失败.docx · 读取失败',
+  ]);
+});

@@ -22,6 +22,7 @@ function excelContract(rows, merges = []) {
     const index = rowIndex + 1;
     return '<row r="' + index + '">' + row.map((value, column) => {
       const address = String.fromCharCode(65 + column) + index;
+      if (typeof value === 'number') return '<c r="' + address + '"><v>' + value + '</v></c>';
       return '<c r="' + address + '" t="inlineStr"><is><t>' + value + '</t></is></c>';
     }).join('') + '</row>';
   }).join('');
@@ -30,6 +31,33 @@ function excelContract(rows, merges = []) {
     : '';
   return zipSync({ 'xl/worksheets/sheet1.xml': strToU8('<worksheet><sheetData>' + body + '</sheetData>' + mergeCells + '</worksheet>') });
 }
+
+test('读取小写金额标签后的 Excel 数值并预填采购合同类型和性质', () => {
+  for (const [amount, expected] of [[270000.25, '270000.25'], [0, '0.00']]) {
+    const xlsx = excelContract([
+      ['采购合同'],
+      ['序号', '物料名称', '数量', '含税单价（元）', '含税总金额（元）'],
+      ['1', '例品甲', 1, amount, amount],
+      ['含税合计', '', '人民币小写\n（元）', amount, '人民币大写', '示例大写金额'],
+    ]);
+    const { fields, notices } = readPurchaseContract('示例合同.xlsx', xlsx);
+    assert.equal(fields.合计金额, expected);
+    assert.equal(fields.合同类型, '普通合同');
+    assert.equal(fields.合同性质, '原材料/成品采购合同');
+    assert.ok(!notices.includes('请核对合同合计金额。'));
+  }
+});
+
+test('小写金额未填或合计冲突时不从后续普通单元格猜金额', () => {
+  for (const rows of [
+    [['含税合计', '人民币小写（元）', '', '人民币大写', 12]],
+    [['含税合计', '人民币小写（元）', 12], ['合同总金额', 24]],
+  ]) {
+    const { fields, notices } = readPurchaseContract('示例合同.xlsx', excelContract(rows));
+    assert.equal(fields.合计金额, undefined);
+    assert.ok(notices.includes('请核对合同合计金额。'));
+  }
+});
 
 test('识别 Word 中明确关联的备货 OA，保留前导零并合并重复引用', () => {
   const doc = wordContract(

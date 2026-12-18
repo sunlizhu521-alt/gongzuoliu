@@ -6,6 +6,8 @@ const fieldset = document.querySelector('#review-fields');
 const oaUrl = document.querySelector('#oa-url');
 const fileInput = document.querySelector('#contract-file');
 const fileField = document.querySelector('#contract-file-field');
+const queueStatus = document.querySelector('#queue-status');
+const queueResults = document.querySelector('#queue-results');
 const company = document.querySelector('#company');
 const stamp = document.querySelector('#stamp');
 const stockOaStatus = document.querySelector('#stock-oa-status');
@@ -49,6 +51,9 @@ let suggestedStamp = '';
 let pollTimer;
 let actionVersion = 0;
 let activeStock;
+let selectedFiles = [];
+let fileIndex = -1;
+const fileResults = new Map();
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers);
@@ -73,9 +78,13 @@ function syncControls() {
   run.hidden = needsInput || uncertain || state === 'saved';
   resume.hidden = !needsInput;
   resume.disabled = busy;
-  nextContract.hidden = !uncertain && state !== 'saved';
+  const hasNext = fileIndex + 1 < selectedFiles.length;
+  const canSkip = hasNext && (state === 'error' || fileResults.get(fileIndex) === '读取失败');
+  nextContract.hidden = !uncertain && state !== 'saved' && !canSkip;
   nextContract.disabled = !connected || busy;
-  nextContract.textContent = uncertain ? '处理其他合同' : '继续处理下一份';
+  if (canSkip) nextContract.textContent = '跳过此文件，继续下一份';
+  else if (uncertain) nextContract.textContent = hasNext ? '处理队列中的下一份' : '处理其他合同';
+  else nextContract.textContent = '继续处理下一份';
   stockRevision.hidden = !needsInput;
   revisionFields.disabled = busy || !needsInput;
   reviseStock.disabled = revisionFields.disabled;
@@ -86,12 +95,32 @@ function showMessage(message, mode = state) {
   status.textContent = message;
 }
 
+function showQueue() {
+  const isBatch = selectedFiles.length > 1;
+  queueStatus.hidden = !isBatch;
+  queueResults.hidden = !isBatch || !fileResults.size;
+  if (!isBatch) return;
+  const remaining = selectedFiles.length - fileIndex - 1;
+  queueStatus.textContent = `第 ${fileIndex + 1} / ${selectedFiles.length} 份 · 后续 ${remaining} 份 · ${selectedFiles[fileIndex].name}`;
+  queueResults.replaceChildren(...[...fileResults].map(([index, result]) => {
+    const item = document.createElement('li');
+    item.textContent = `${index + 1}. ${selectedFiles[index].name} · ${result}`;
+    return item;
+  }));
+}
+
 function showState(data) {
   if (!states.has(data.state)) throw new Error('工作流返回了无法识别的状态。');
   connected = true;
   state = data.state;
   if (!oaUrl.value && data.oaUrl) oaUrl.value = data.oaUrl;
   if (state === 'saved' || state === 'save-uncertain' || state === 'error') hasFile = false;
+  if (fileIndex >= 0) {
+    if (state === 'saved' && data.requestId) fileResults.set(fileIndex, `草稿记录 ID ${data.requestId}`);
+    if (state === 'save-uncertain') fileResults.set(fileIndex, '保存结果待核对');
+    if (state === 'error') fileResults.set(fileIndex, '处理失败');
+    showQueue();
+  }
   if (ongoingStates.has(state)) {
     const stock = JSON.stringify([data.stockOa, data.stockNumber]);
     if (stock !== activeStock) {
@@ -187,11 +216,12 @@ function fillImported(data) {
   showImport('文件已读取，请核对识别结果和带星号的字段。', notices);
 }
 
-fileInput.addEventListener('change', async () => {
-  const file = fileInput.files[0];
+async function importContract(index) {
+  fileIndex = index;
+  const file = selectedFiles[index];
   hasFile = false;
-  if (!file) { syncControls(); return; }
   setBusy(true);
+  showQueue();
   showImport('正在读取合同…');
   try {
     const data = await api('/api/import', {
@@ -207,10 +237,27 @@ fileInput.addEventListener('change', async () => {
     requestId.hidden = true;
     showMessage(defaultMessage.idle);
   } catch (error) {
-    fileInput.value = '';
+    fileResults.set(index, '读取失败');
+    if (index + 1 === selectedFiles.length) fileInput.value = '';
+    showQueue();
     showImport('', [error.message]);
   } finally {
     setBusy(false);
+  }
+}
+
+fileInput.addEventListener('change', () => {
+  if (busy || ongoingStates.has(state)) return;
+  selectedFiles = [...fileInput.files];
+  fileResults.clear();
+  if (selectedFiles.length) {
+    void importContract(0);
+  } else {
+    fileIndex = -1;
+    hasFile = false;
+    showQueue();
+    showImport('');
+    syncControls();
   }
 });
 
@@ -251,8 +298,12 @@ stockRevision.addEventListener('submit', event => {
 });
 nextContract.addEventListener('click', () => {
   if (nextContract.disabled || nextContract.hidden) return;
-  fileInput.value = '';
-  fileInput.click();
+  if (fileIndex + 1 < selectedFiles.length) {
+    void importContract(fileIndex + 1);
+  } else {
+    fileInput.value = '';
+    fileInput.click();
+  }
 });
 company.addEventListener('input', updateStamp);
 stockOaStatus.addEventListener('change', () => syncStockNumber(stockOaStatus, stockOaNumber, stockOaNumberField));

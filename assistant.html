@@ -86,7 +86,8 @@
     .actions[data-state="saved"] { border-color: #83b1a3; }
     .actions[data-state="saved"] #workflow-status { color: #07534b; }
     #request-id { margin-top: 5px; font-size: .87rem; font-weight: 650; }
-    #import-status { margin-top: 9px; }
+    #queue-status, #import-status { margin-top: 9px; overflow-wrap: anywhere; }
+    #queue-results { margin: 6px 0 0; padding-left: 1.15rem; overflow-wrap: anywhere; }
     #import-notices { margin: 8px 0 0; padding-left: 1.15rem; font-size: .88rem; line-height: 1.5; }
     #stock-revision { margin-top: 14px; }
     #stock-revision h2 { margin-bottom: 0; }
@@ -120,10 +121,12 @@
           </div>
           <div id="contract-file-field" class="field half">
             <label for="contract-file">选择合同 <span aria-hidden="true">*</span></label>
-            <input id="contract-file" type="file" accept=".docx,.xlsx" aria-describedby="file-help import-status" required>
-            <p id="file-help" class="hint">每次一份 Word（.docx）或 Excel（.xlsx）合同。</p>
+            <input id="contract-file" type="file" accept=".docx,.xlsx" aria-describedby="file-help queue-status import-status" required multiple>
+            <p id="file-help" class="hint">可多选 Word（.docx）或 Excel（.xlsx）合同，按选定顺序逐份核对并保存草稿。</p>
           </div>
         </fieldset>
+        <p id="queue-status" class="hint" role="status" hidden></p>
+        <ul id="queue-results" class="hint" aria-label="本批合同处理结果" hidden></ul>
         <p id="import-status" class="hint" role="status" hidden></p>
         <ul id="import-notices" aria-label="合同内容核对提示" hidden></ul>
       </section>

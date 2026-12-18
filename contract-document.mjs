@@ -186,6 +186,7 @@ const labelKey = value => value.normalize('NFKC').replace(/\s/g, '');
 const BUYER = /^(?:采购方\(甲方\)|买方\(甲方\)|甲方|采购方|买方)$/;
 const SELLER = /^(?:供应方\(乙方\)|供货方\(乙方\)|卖方\(乙方\)|乙方|供应方|供货方|卖方)$/;
 const TOTAL = /^(?:(?:含税运?)?合计|合同(?:合计|总金额|总价)|价税合计)(?:\((?:人民币|元|小写)\))*$/;
+const LOWERCASE_AMOUNT_LABEL = /^(?:人民币)?小写(?:\((?:人民币|元)\))?:?$/;
 const STOCK_OA_LABEL = /(?:(?:关联\s*(?:的\s*)?)?(?:OA\s*)?(?:采购\s*)?备货(?:\s*OA)?(?:\s*(?:需求\s*)?流程)?(?:\s*(?:编号|单号|号))?|OA\s*(?:流程\s*)?(?:编号|单号|号))/.source;
 const STOCK_OA_NUMBER = /MDST-(?:WCBH|DZZPPJ)\d{11}(?![A-Z0-9_-]|\.\d)/.source;
 const STOCK_OA_LIST = STOCK_OA_NUMBER + '(?:\\s*(?:[,、;/]|以及|或者|和|与|及|或)\\s*' + STOCK_OA_NUMBER + ')*';
@@ -196,8 +197,9 @@ const STOCK_OA_HEADER = new RegExp('^' + STOCK_OA_LABEL + ':?$', 'iu');
 const STOCK_OA_TOKEN = new RegExp('(?<![A-Z0-9_-])' + STOCK_OA_NUMBER, 'giu');
 const INACTIVE_STOCK_OA = /(?:历史|旧|原|上期)\s*(?:备货(?:\s*OA)?(?:流程)?|流程|OA)?\s*(?:编号|单号|号)|作废|无效|失效|撤销|停用|取消关联|(?:勿|不要|不再|无需)(?:使用|关联|采用)/iu;
 
-function valuesFor(rows, label, accepts = value => Boolean(value)) {
+function valuesFor(rows, label, accepts = Boolean, skipLabel) {
   const values = [];
+  const hasValue = value => value && !skipLabel?.test(labelKey(value));
   for (const row of rows) {
     row.forEach((cell, index) => {
       if (!cell) return;
@@ -205,7 +207,7 @@ function valuesFor(rows, label, accepts = value => Boolean(value)) {
       const key = labelKey(split < 0 ? cell : cell.slice(0, split));
       if (!label.test(key)) return;
       const inline = split < 0 ? '' : cell.slice(split + 1).trim();
-      const value = inline || row.slice(index + 1).find(Boolean);
+      const value = hasValue(inline) ? inline : row.slice(index + 1).find(hasValue);
       if (value && accepts(value)) values.push(value);
     });
   }
@@ -359,7 +361,7 @@ function extractFields(rows, sheet) {
     else notices.push(`请核对「${name}」。`);
   }
 
-  const totals = valuesFor(rows, TOTAL, value => Boolean(amountFrom(value)));
+  const totals = valuesFor(rows, TOTAL, value => Boolean(amountFrom(value)), LOWERCASE_AMOUNT_LABEL);
   const amounts = [...new Set(totals.map(amountFrom))];
   if (amounts.length === 1) fields.合计金额 = amounts[0];
   else notices.push('请核对合同合计金额。');
