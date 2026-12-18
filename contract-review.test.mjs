@@ -1009,6 +1009,110 @@ test('one click saves the whole batch in order and keeps existing draft receipts
     `${index + 1}. ${file} · 草稿记录 ID ${receipts[index]}`));
 });
 
+test('uses the first chosen classification as batch defaults while reading each amount separately', async t => {
+  const filenames = ['首份框架合同.docx', '零金额合同.docx', '金额待核对合同.docx'];
+  const amounts = ['17.25', '0.00', ''];
+  const imports = [];
+  const saves = [];
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/import') {
+      const name = decodeURIComponent(request.headers()['x-file-name']);
+      imports.push(name);
+      const index = filenames.indexOf(name);
+      const recognized = index === 0 || index === 1;
+      return {
+        fields: {
+          ...batchFields,
+          合同类型: recognized ? batchFields.合同类型 : undefined,
+          合同性质: recognized ? batchFields.合同性质 : undefined,
+          合计金额: amounts[index] ?? '8.50',
+        },
+        inferredClassification: index === 1 ? ['合同类型', '合同性质'] : undefined,
+      };
+    }
+    if (path === '/api/run') {
+      const input = request.postDataJSON();
+      assert.equal(input.batch, true);
+      saves.push(input.fields);
+      return input.fields.合计金额
+        ? { state: 'saved', requestId: String(78500 + saves.length) }
+        : { error: '请核对当前合同的合计金额。' };
+    }
+    assert.equal(path, '/api/state');
+    return { state: 'idle', oaUrl };
+  });
+
+  const picker = wizard.locator('#contract-file');
+  await picker.setInputFiles(batchFiles(filenames, amounts));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  await wizard.locator('#contract-type').selectOption('框架合同');
+  await wizard.locator('#contract-nature').selectOption('其他');
+  await wizard.getByRole('button', { name: '批量保存草稿', exact: true }).click();
+
+  await wizard.getByText(/请核对当前合同的合计金额/).waitFor();
+  assert.deepEqual(imports, filenames);
+  assert.deepEqual(saves.map(fields => [fields.合同类型, fields.合同性质, fields.合计金额]), [
+    ['框架合同', '其他', '17.25'],
+    ['框架合同', '其他', '0.00'],
+    ['框架合同', '其他', undefined],
+  ]);
+  assert.equal(await wizard.locator('#amount').inputValue(), '');
+  await wizard.locator('#amount').fill('32.10');
+  await wizard.getByRole('button', { name: '批量保存草稿', exact: true }).click();
+  await wizard.locator('#queue-results').getByText('3. 金额待核对合同.docx · 草稿记录 ID 78504', { exact: true }).waitFor();
+  assert.equal(saves.at(-1).合计金额, '32.10');
+
+  await picker.setInputFiles(batchFiles(['新批次首份.docx', '新批次次份.docx']));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  assert.equal(await wizard.locator('#contract-type').inputValue(), '');
+  assert.equal(await wizard.locator('#contract-nature').inputValue(), '');
+  assert.equal(await wizard.locator('#amount').inputValue(), '8.50');
+  assert.equal(saves.length, 4);
+});
+
+test('pauses on a source classification that differs from the first selection without changing the batch defaults', async t => {
+  const filenames = ['首份采购合同.docx', '不同分类合同.docx', '沿用初选的合同.docx'];
+  const imports = [];
+  const saves = [];
+  const classification = [
+    [batchFields.合同类型, batchFields.合同性质],
+    ['软件系统类合同', '其他'],
+    [undefined, undefined],
+  ];
+  const wizard = await openWizardFixture(t, (path, request) => {
+    if (path === '/api/import') {
+      const name = decodeURIComponent(request.headers()['x-file-name']);
+      imports.push(name);
+      const [合同类型, 合同性质] = classification[filenames.indexOf(name)];
+      return { fields: { ...batchFields, 合同类型, 合同性质 } };
+    }
+    if (path === '/api/run') {
+      const input = request.postDataJSON();
+      assert.equal(input.batch, true);
+      saves.push([input.fields.合同类型, input.fields.合同性质]);
+      return { state: 'saved', requestId: String(78600 + saves.length) };
+    }
+    assert.equal(path, '/api/state');
+    return { state: 'idle', oaUrl };
+  });
+
+  await wizard.locator('#contract-file').setInputFiles(batchFiles(filenames));
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  const run = wizard.getByRole('button', { name: '批量保存草稿', exact: true });
+  await run.click();
+  await wizard.locator('#queue-status').filter({ hasText: /第 2 \/ 3 份/ }).waitFor();
+  await wizard.locator('#workflow-status, #import-notices').filter({ hasText: /不一致|冲突/ }).first().waitFor();
+  assert.deepEqual(imports, filenames.slice(0, 2));
+  assert.deepEqual(saves, [classification[0]]);
+  assert.equal(await wizard.locator('#contract-type').inputValue(), classification[1][0]);
+  assert.equal(await wizard.locator('#contract-nature').inputValue(), classification[1][1]);
+
+  await run.click();
+  await wizard.locator('#queue-results').getByText('3. 沿用初选的合同.docx · 草稿记录 ID 78603', { exact: true }).waitFor();
+  assert.deepEqual(imports, filenames);
+  assert.deepEqual(saves, [classification[0], classification[1], classification[0]]);
+});
+
 test('stops batch on missing data, then uses manual correction and OA review to resume', async t => {
   const filenames = ['第一份.docx', '待补合同.docx', '最后一份.docx'];
   const imports = [];

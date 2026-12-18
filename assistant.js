@@ -28,6 +28,7 @@ const importNotices = document.querySelector('#import-notices');
 const actions = document.querySelector('#actions');
 const status = document.querySelector('#workflow-status');
 const requestId = document.querySelector('#request-id');
+const classificationFields = [document.querySelector('#contract-type'), document.querySelector('#contract-nature')];
 const run = document.querySelector('#run');
 const resume = document.querySelector('#resume');
 const nextContract = document.querySelector('#next-contract');
@@ -54,6 +55,7 @@ let activeStock;
 let selectedFiles = [];
 let fileIndex = -1;
 let batchActive = false;
+let batchClassification;
 let currentDraftId = '';
 const fileResults = new Map();
 
@@ -228,6 +230,15 @@ function fillImported(data) {
     field.value = data.fields?.[field.name] ?? initial;
     if (data.fields?.[field.name] && !field.value) notices.push(`请在界面核对「${field.name}」的 OA 选项。`);
   }
+  const conflicts = [];
+  if (batchClassification && fileIndex > batchClassification.index) {
+    for (const field of classificationFields) {
+      const original = data.fields?.[field.name];
+      const suggested = batchClassification.values[field.name];
+      if (original == null || data.inferredClassification?.includes(field.name)) field.value = suggested;
+      else if (original !== suggested) conflicts.push(field.name);
+    }
+  }
   suggestedStamp = '';
   updateStamp();
   payment.required = data.fields?.[payment.name] === '';
@@ -236,6 +247,7 @@ function fillImported(data) {
   stockOaStatus.value = stockOaNumber.value.trim() ? 'yes' : '';
   syncStockNumber(stockOaStatus, stockOaNumber, stockOaNumberField);
   showImport('文件已读取，请核对识别结果和带星号的字段。', notices);
+  return conflicts;
 }
 
 async function importContract(index, runAfterImport = false) {
@@ -252,13 +264,18 @@ async function importContract(index, runAfterImport = false) {
       headers: { 'x-file-name': encodeURIComponent(file.name) },
       body: file,
     });
-    fillImported(data);
+    const conflicts = fillImported(data);
     hasFile = true;
     state = 'idle';
     activeStock = undefined;
     requestId.textContent = '';
     requestId.hidden = true;
-    showMessage(selectedFiles.length > 1 ? '点击「批量保存草稿」后，将按顺序处理本批合同。' : defaultMessage.idle);
+    if (conflicts.length) {
+      batchActive = false;
+      showMessage(`「${conflicts.join('、')}」与本批首次确认的值不一致，请核对当前合同后继续。`, 'error');
+    } else {
+      showMessage(selectedFiles.length > 1 ? '点击「批量保存草稿」后，将按顺序处理本批合同。' : defaultMessage.idle);
+    }
   } catch (error) {
     batchActive = false;
     fileResults.set(index, '读取失败');
@@ -269,13 +286,14 @@ async function importContract(index, runAfterImport = false) {
   } finally {
     setBusy(false);
   }
-  if (runAfterImport && hasFile) runCurrent();
+  if (runAfterImport && hasFile && batchActive) runCurrent();
 }
 
 fileInput.addEventListener('change', () => {
   if (busy || ongoingStates.has(state)) return;
   selectedFiles = [...fileInput.files];
   batchActive = false;
+  batchClassification = undefined;
   fileResults.clear();
   if (selectedFiles.length) {
     void importContract(0);
@@ -326,6 +344,10 @@ form.addEventListener('submit', event => {
   if (!hasFile || busy || state !== 'idle') return;
   const isBatch = selectedFiles.length > 1;
   if (!isBatch && !form.reportValidity()) return;
+  if (isBatch && (!batchClassification || batchClassification.index === fileIndex)) {
+    const values = Object.fromEntries(classificationFields.map(field => [field.name, field.value]));
+    batchClassification = classificationFields.every(field => field.value) ? { index: fileIndex, values } : undefined;
+  }
   batchActive = isBatch;
   runCurrent();
 });

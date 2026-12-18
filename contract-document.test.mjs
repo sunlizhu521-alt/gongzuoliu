@@ -40,10 +40,11 @@ test('读取小写金额标签后的 Excel 数值并预填采购合同类型和�
       ['1', '例品甲', 1, amount, amount],
       ['含税合计', '', '人民币小写\n（元）', amount, '人民币大写', '示例大写金额'],
     ]);
-    const { fields, notices } = readPurchaseContract('示例合同.xlsx', xlsx);
+    const { fields, notices, inferredClassification } = readPurchaseContract('示例合同.xlsx', xlsx);
     assert.equal(fields.合计金额, expected);
     assert.equal(fields.合同类型, '普通合同');
     assert.equal(fields.合同性质, '原材料/成品采购合同');
+    assert.deepEqual(inferredClassification, ['合同类型', '合同性质']);
     assert.ok(!notices.includes('请核对合同合计金额。'));
   }
 });
@@ -57,6 +58,63 @@ test('小写金额未填或合计冲突时不从后续普通单元格猜金额',
     assert.equal(fields.合计金额, undefined);
     assert.ok(notices.includes('请核对合同合计金额。'));
   }
+});
+
+test('同口径明细金额按分核对，合计不一致时留空', () => {
+  const build = (basis, total) => excelContract([
+    ['采购合同'],
+    ['序号', '物料名称', '数量', basis + '总金额（元）'],
+    ['1', '例品甲', 1, 0.10],
+    ['2', '例品乙', 1, 0.20],
+    ['3', '例品丙', 1, 0],
+    [basis + '合计', '', '人民币小写（元）', total],
+  ]);
+  for (const basis of ['含税', '含税运']) {
+    const verified = readPurchaseContract('示例合同.xlsx', build(basis, 0.30));
+    assert.equal(verified.fields.合计金额, '0.30');
+    const conflict = readPurchaseContract('示例合同.xlsx', build(basis, 0.31));
+    assert.equal(conflict.fields.合计金额, undefined);
+    assert.ok(conflict.notices.some(notice => notice.includes('明细合计不一致')));
+  }
+});
+
+test('明细和合计口径不同或明细不完整时保留明确的原件合计', () => {
+  for (const [detailAmount, footerLabel] of [[0.30, '含税运合计'], ['', '含税合计']]) {
+    const xlsx = excelContract([
+      ['序号', '物料名称', '数量', '含税总金额（元）'],
+      ['1', '例品甲', 1, detailAmount],
+      [footerLabel, '', '人民币小写（元）', 0.50],
+    ]);
+    assert.equal(readPurchaseContract('示例合同.xlsx', xlsx).fields.合计金额, '0.50');
+  }
+  const noTotal = excelContract([
+    ['序号', '物料名称', '数量', '含税总金额（元）'],
+    ['1', '例品甲', 1, 0.50],
+  ]);
+  assert.equal(readPurchaseContract('示例合同-0.50.xlsx', noTotal).fields.合计金额, undefined);
+});
+
+test('原件的明确分类单独识别，只有从采购明细得出的分类标记为推断', () => {
+  const xlsx = excelContract([
+    ['采购合同'],
+    ['合同类型', '框架合同'],
+    ['序号', '物料名称', '数量', '含税总金额（元）'],
+    ['1', '例品甲', 1, 10],
+    ['含税合计', 10],
+  ]);
+  const { fields, inferredClassification } = readPurchaseContract('示例合同.xlsx', xlsx);
+  assert.deepEqual([fields.合同类型, fields.合同性质], ['框架合同', '原材料/成品采购合同']);
+  assert.deepEqual(inferredClassification, ['合同性质']);
+
+  const word = wordContract(['合同类型：普通合同', '合同类型：框架合同', '合同性质：原材料／成品采购合同']);
+  const conflicting = readPurchaseContract('示例合同.docx', word);
+  assert.equal(conflicting.fields.合同类型, '');
+  assert.equal(conflicting.fields.合同性质, '原材料/成品采购合同');
+  assert.deepEqual(conflicting.inferredClassification, []);
+  assert.ok(conflicting.notices.some(notice => notice.includes('合同类型')));
+  const unknown = readPurchaseContract('示例合同.docx', wordContract(['合同类型：', '合同性质：后续另定']));
+  assert.equal(unknown.fields.合同类型, '');
+  assert.equal(unknown.fields.合同性质, '');
 });
 
 test('识别 Word 中明确关联的备货 OA，保留前导零并合并重复引用', () => {

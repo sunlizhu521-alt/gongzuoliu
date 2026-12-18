@@ -187,6 +187,14 @@ const BUYER = /^(?:采购方\(甲方\)|买方\(甲方\)|甲方|采购方|买方)
 const SELLER = /^(?:供应方\(乙方\)|供货方\(乙方\)|卖方\(乙方\)|乙方|供应方|供货方|卖方)$/;
 const TOTAL = /^(?:(?:含税运?)?合计|合同(?:合计|总金额|总价)|价税合计)(?:\((?:人民币|元|小写)\))*$/;
 const LOWERCASE_AMOUNT_LABEL = /^(?:人民币)?小写(?:\((?:人民币|元)\))?:?$/;
+const CONTRACT_CLASSIFICATION = [
+  { field: '合同类型', choices: ['普通合同', '框架合同', '软件系统类合同'], purchase: '普通合同' },
+  {
+    field: '合同性质',
+    choices: ['销售合同', '原材料/成品采购合同', '物流仓储安装服务合同', '推广服务合同', '解除合同', '其他'],
+    purchase: '原材料/成品采购合同',
+  },
+];
 const STOCK_OA_LABEL = /(?:(?:关联\s*(?:的\s*)?)?(?:OA\s*)?(?:采购\s*)?备货(?:\s*OA)?(?:\s*(?:需求\s*)?流程)?(?:\s*(?:编号|单号|号))?|OA\s*(?:流程\s*)?(?:编号|单号|号))/.source;
 const STOCK_OA_NUMBER = /MDST-(?:WCBH|DZZPPJ)\d{11}(?![A-Z0-9_-]|\.\d)/.source;
 const STOCK_OA_LIST = STOCK_OA_NUMBER + '(?:\\s*(?:[,、;/]|以及|或者|和|与|及|或)\\s*' + STOCK_OA_NUMBER + ')*';
@@ -255,6 +263,28 @@ function amountFrom(value) {
   return `${whole}.${(match[2] || '').padEnd(2, '0')}`;
 }
 
+function materialTotalConflicts(rows, header, end, itemCount) {
+  if (!itemCount || itemCount !== end - header - 1 || !rows[end]) return false;
+  const columns = rows[header].flatMap((cell, index) => {
+    const basis = cell && labelKey(cell).match(/^(含税运?)总金额(?:\((?:元|人民币)\))?$/)?.[1];
+    return basis ? [{ index, basis }] : [];
+  });
+  if (columns.length !== 1) return false;
+  const [{ index, basis }] = columns;
+  const footerLabel = new RegExp(`^${basis}合计(?:\\((?:元|人民币|小写)\\))*$`);
+  const totals = valuesFor([rows[end]], footerLabel,
+    value => !/美元|USD|\$/i.test(value.normalize('NFKC')) && Boolean(amountFrom(value)), LOWERCASE_AMOUNT_LABEL);
+  if (totals.length !== 1) return false;
+
+  const details = rows.slice(header + 1, end).map(row => {
+    const value = row[index]?.normalize('NFKC') ?? '';
+    return /^[\d,.]+$/.test(value) ? amountFrom(value) : '';
+  });
+  if (details.some(value => !value)) return false;
+  const cents = value => BigInt(value.replace('.', ''));
+  return details.reduce((total, value) => total + cents(value), 0n) !== cents(amountFrom(totals[0]));
+}
+
 function materialTable(rows, sheet) {
   const header = rows.findIndex(row => row.some(cell => cell && /^(?:物料|产品|货物)名称$/.test(labelKey(cell))));
   const items = [];
@@ -274,11 +304,12 @@ function materialTable(rows, sheet) {
     }
   }
   let continuationEnd = 0;
-  for (let index = header + 1; index < rows.length; index++) {
-    const row = rows[index];
+  let end = header + 1;
+  for (; end < rows.length; end++) {
+    const row = rows[end];
     const startsItem = row[name] && (serial < 0 || /^\d+$/.test(row[serial] || '')) &&
       (quantity < 0 || /^\d+(?:\.\d+)?$/.test(row[quantity] || ''));
-    const sheetRow = sheet?.rowNumbers[index];
+    const sheetRow = sheet?.rowNumbers[end];
     if (!startsItem) {
       if (!sheetRow || sheetRow > continuationEnd) break;
       if (row[remark]) remarks.push(row[remark]);
@@ -289,7 +320,7 @@ function materialTable(rows, sheet) {
     if (row[remark]) remarks.push(row[remark]);
     continuationEnd = continuationEnds.get(sheetRow) ?? 0;
   }
-  return { items, remarks };
+  return { items, remarks, amountConflict: Boolean(sheet) && materialTotalConflicts(rows, header, end, items.length) };
 }
 
 function deliveryDate(rows) {
@@ -348,7 +379,8 @@ function advanceOption(rows, payment, affirmative, cashOnDelivery) {
 function extractFields(rows, sheet) {
   const fields = {};
   const notices = [];
-  const { items, remarks } = materialTable(rows, sheet);
+  const inferredClassification = [];
+  const { items, remarks, amountConflict } = materialTable(rows, sheet);
   const { numbers, inactive } = stockOaReferences(rows, sheet ? remarks : []);
   if (numbers.length === 1 && !inactive) fields.关联采购备货流程 = numbers[0];
   if (numbers.length > 1) notices.push('合同中识别到多个备货 OA 编号，请核对后手动填写「关联采购备货流程」。');
@@ -363,7 +395,8 @@ function extractFields(rows, sheet) {
 
   const totals = valuesFor(rows, TOTAL, value => Boolean(amountFrom(value)), LOWERCASE_AMOUNT_LABEL);
   const amounts = [...new Set(totals.map(amountFrom))];
-  if (amounts.length === 1) fields.合计金额 = amounts[0];
+  if (amountConflict) notices.push('合同合计金额与同口径明细合计不一致，请核对后填写「合计金额」。');
+  else if (amounts.length === 1) fields.合计金额 = amounts[0];
   else notices.push('请核对合同合计金额。');
 
   const currency = [...totals, ...valuesFor(rows, /^币种$/)].join(' ');
@@ -378,9 +411,17 @@ function extractFields(rows, sheet) {
   if (!fields.币种) notices.push('请核对合同币种。');
 
   const purchaseTitle = rows.some(row => row.some(cell => cell && /^(?:产品|物料|货物)?采购合同$/.test(labelKey(cell))));
-  if (purchaseTitle && items.length && fields.合计金额) {
-    fields.合同类型 = '普通合同';
-    fields.合同性质 = '原材料/成品采购合同';
+  for (const { field, choices, purchase } of CONTRACT_CLASSIFICATION) {
+    const hasLabel = rows.some(row => row.some(cell => cell && labelKey(cell.split(/[:：]/u, 1)[0]) === field));
+    if (hasLabel) {
+      const values = valuesFor(rows, new RegExp(`^${field}$`));
+      const [choice, ...remaining] = [...new Set(values.map(value => choices.find(option => labelKey(option) === labelKey(value))))];
+      fields[field] = choice && !remaining.length ? choice : '';
+      if (!fields[field]) notices.push(`请核对合同原件的「${field}」。`);
+    } else if (purchaseTitle && items.length && fields.合计金额) {
+      fields[field] = purchase;
+      inferredClassification.push(field);
+    }
   }
 
   const payment = valuesFor(rows, /^(?:付款方式|付款条件|支付方式|结算方式)$/);
@@ -430,7 +471,7 @@ function extractFields(rows, sheet) {
   const invoice = valuesFor(rows, /^发票类型$/);
   if (invoice.length === 1) details.push(`发票类型\n${invoice[0]}`);
   if (details.length) fields.合同详情 = details.join('\n\n');
-  return { fields, notices };
+  return { fields, notices, inferredClassification };
 }
 
 export function readPurchaseContract(fileName, bytes) {
@@ -448,7 +489,7 @@ export function readPurchaseContract(fileName, bytes) {
     if (!sheets.length) throw new Error('未找到 Excel 合同工作表。');
     const contracts = sheets.filter(({ rows }) => valuesFor(rows, BUYER).length && valuesFor(rows, SELLER).length);
     if (sheets.length > 1 && contracts.length !== 1) {
-      return { fields: {}, notices: ['有多张工作表，无法唯一识别合同。请手工核对并填写。'] };
+      return { fields: {}, notices: ['有多张工作表，无法唯一识别合同。请手工核对并填写。'], inferredClassification: [] };
     }
     const sheet = contracts[0] || sheets[0];
     return extractFields(sheet.rows, sheet);
