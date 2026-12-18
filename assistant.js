@@ -243,8 +243,6 @@ async function importContract(index, runAfterImport = false) {
   const file = selectedFiles[index];
   hasFile = false;
   currentDraftId = '';
-  requestId.textContent = '';
-  requestId.hidden = true;
   setBusy(true);
   showQueue();
   showImport('正在读取合同…');
@@ -258,6 +256,8 @@ async function importContract(index, runAfterImport = false) {
     hasFile = true;
     state = 'idle';
     activeStock = undefined;
+    requestId.textContent = '';
+    requestId.hidden = true;
     showMessage(selectedFiles.length > 1 ? '点击「批量保存草稿」后，将按顺序处理本批合同。' : defaultMessage.idle);
   } catch (error) {
     batchActive = false;
