@@ -600,6 +600,34 @@ test('无维度表行号时单列人工核对项', async t => {
   assert.ok(result.manual.some(m => m.includes('行号')));
 });
 
+const confirmedBank = { ...fields, oaBankName: '样例银行甲地清算中心' };
+
+test('本单已确认的 OA 清算中心名称和联动行号均相符才回填账号', async t => {
+  const context = await scenario(t, { bankOptions: [[confirmedBank.oaBankName, fields.bankCode]], codeOnly: true });
+  const result = await preparePayment(context, { oaUrl, fields: confirmedBank, invoices: [], attachments: [] });
+  const form = context.pages().find(p => p.url().includes('static4form/'));
+  assert.deepEqual(await form.evaluate(() => window.bankPicks), [['dblclick', true, fields.bankCode]]);
+  assert.equal(await form.locator('[data-fieldmark=field10980] .ant-select-selection__choice__content').innerText(), confirmedBank.oaBankName);
+  assert.equal(await form.locator('[data-fieldmark=field10971]').innerText(), fields.bankCode);
+  assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
+  assert.ok(result.filled.includes('收款账号'));
+  assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+});
+
+for (const [bankMode, name] of [['editable', confirmedBank.oaBankName], ['linked', '样例银行乙地清算中心']]) {
+  test('本单已确认的清算中心，' + (bankMode === 'editable' ? '行号未联动不代填行号' : '返回名称与确认值不符') + '，不填账号、不上传', async t => {
+    const context = await scenario(t, { bankMode, bankOptions: [[name, fields.bankCode]], codeOnly: true });
+    await assert.rejects(preparePayment(context, {
+      oaUrl, fields: confirmedBank, invoices: [], attachments: [file('合同.pdf')],
+    }), /银行信息未核验/);
+    const form = context.pages().find(p => p.url().includes('static4form/'));
+    assert.deepEqual(await form.evaluate(() => window.bankPicks), [['dblclick', true, fields.bankCode]]);
+    if (bankMode === 'editable') assert.equal(await form.locator('#field10971').inputValue(), '');
+    assert.equal(await form.locator('#field6746').inputValue(), '');
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}
+
 for (const duplicate of [false, true]) {
   test(duplicate ? '两家银行行号相同不选择、不上传' : '双击行号后银行名称回读冲突时不填账号、不上传', async t => {
     const bankOptions = [['另一家银行支行', fields.bankCode]];

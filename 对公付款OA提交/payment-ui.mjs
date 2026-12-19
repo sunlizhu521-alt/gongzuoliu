@@ -22,6 +22,8 @@ const fields = ['payee', 'company', 'currency', 'date', 'order', 'contractAmount
 const bankChoice = $('bank-choice');
 const bankHint = $('bank-hint');
 const bankChecked = $('bank-checked');
+const oaBankName = $('oa-bank-name');
+const oaBankChecked = $('oa-bank-checked');
 let lookupVersion = 0;
 let lookupTimer;
 let lookingUp = false;
@@ -87,7 +89,13 @@ function readContract(file) {
   return contractReads.get(file);
 }
 
+function clearOaBankName() {
+  oaBankName.value = '';
+  oaBankChecked.checked = false;
+}
+
 function setBank(option) {
+  clearOaBankName();
   $('bankName').value = option?.bankName ?? '';
   $('bankAccount').value = option?.bankAccount ?? '';
   confirmed.checked = bankChecked.checked = false;
@@ -100,6 +108,7 @@ function selectedBank() {
 }
 
 function matchBank({ preserve = false, debounce = false } = {}) {
+  clearOaBankName();
   clearTimeout(lookupTimer);
   const version = ++lookupVersion;
   const payee = $('payee').value.trim();
@@ -176,13 +185,15 @@ function syncControls() {
   details.disabled = frozen || !active?.report;
   const awaitingChoice = bankOptions.length > 1 && !bankChoice.value;
   $('bankCode').value = selectedBank()?.bankCode ?? '';
+  $('oa-bank-review').hidden = !$('bankCode').value;
+  $('oa-bank-check').hidden = !oaBankName.value.trim();
   $('bankName').disabled = $('bankAccount').disabled = lookingUp || awaitingChoice;
   const manualBank = !lookingUp && !awaitingChoice && $('payee').value.trim() && !selectedBank();
   $('bank-review').hidden = !manualBank;
   const account = $('bankAccount').value.replace(/\s+/gu, '');
   $('bankAccount').setCustomValidity(account && (!/^\d+$/.test(account) || !/[1-9]/.test(account)) ? '请核对账号，填写完整数字。' : '');
   const bankReady = !lookingUp && !awaitingChoice && $('bankName').value.trim() && /^\d+$/.test(account) && /[1-9]/.test(account)
-    && (!manualBank || bankChecked.checked);
+    && (!manualBank || bankChecked.checked) && (!oaBankName.value.trim() || oaBankChecked.checked);
   confirmed.disabled = details.disabled || !bankReady || uploadProblems(eligibleEntries()).length > 0
     || Boolean(fileRows.querySelector('[data-edited]'));
   run.disabled = confirmed.disabled || !confirmed.checked;
@@ -391,6 +402,7 @@ function captureFields() {
 }
 
 function openGroup(index) {
+  clearOaBankName();
   ++lookupVersion;
   clearTimeout(lookupTimer);
   lookingUp = false;
@@ -450,7 +462,9 @@ bankChoice.addEventListener('change', () => {
     : active.chosenBank ? '请按原件补全银行名称和账号。' : '请选择本次收款账号。';
   syncControls();
 });
+oaBankName.addEventListener('input', () => { oaBankChecked.checked = false; });
 for (const name of ['bankName', 'bankAccount']) $(name).addEventListener('input', () => {
+  clearOaBankName();
   bankChecked.checked = false;
   bankHint.classList.toggle('issue', !selectedBank());
   bankHint.textContent = selectedBank() ? '已匹配维度表。' : '已手动修改，请核对银行全称和账号。';
@@ -472,6 +486,7 @@ form.addEventListener('submit', async event => {
   data.append('fields', JSON.stringify({
     ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked,
     bankCode: bank?.bankCode || '', bankManual: !bank && bankChecked.checked, bankChosen: bankOptions.length > 1,
+    oaBankName: oaBankName.value.trim(), oaBankConfirmed: oaBankChecked.checked,
   }));
   for (const item of eligibleEntries()) {
     data.append(['invoice', 'payable'].includes(item.kind) ? item.kind : 'attachment', item.file, item.file.name);
@@ -483,6 +498,7 @@ form.addEventListener('submit', async event => {
   setStatus('正在把本组资料交给本机助手…', 'running');
   try {
     const response = await api('/api/prepare', { method: 'POST', body: data });
+    clearOaBankName();
     draft.attempted = true;
     showWorkflow(response);
   } catch (error) {

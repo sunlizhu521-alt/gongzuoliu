@@ -17,9 +17,9 @@ import { preparePayment } from './payment-oa.mjs';
 const configFile = fileURLToPath(new URL('./local/settings.json', import.meta.url));
 const textFields = [
   'payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'prepayment', 'title',
-  'exchangeRate', 'bankName', 'bankAccount', 'bankCode',
+  'exchangeRate', 'bankName', 'bankAccount', 'bankCode', 'oaBankName',
 ];
-const fieldLimits = { notes: 4000, order: 300 };
+const fieldLimits = { notes: 4000, order: 300, oaBankName: 100 };
 
 function oaOrigin(input) {
   try {
@@ -59,6 +59,10 @@ async function validateFields(form, findBank) {
   } else if ((options.length > 1 && data.bankChosen !== true) ||
       matches.filter(row => row.bankCode === fields.bankCode).length !== 1) {
     throw new Error('维度表中的银行信息已变化，请点击「重新匹配」并核对。');
+  }
+  if (fields.oaBankName && (data.oaBankConfirmed !== true || data.bankManual === true ||
+      !/^\d{12}$/.test(fields.bankCode) || !/\p{L}/u.test(fields.oaBankName) || /[\r\n]/.test(fields.oaBankName))) {
+    throw new Error('仅限维度表完整匹配的账号及行号，请核实并勾选本单 OA 银行显示名。');
   }
   if (fields.date) {
     const parsed = new Date(`${fields.date}T00:00:00Z`);

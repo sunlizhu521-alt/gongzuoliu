@@ -120,8 +120,13 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await at('oaUrl').fill('https://oa.example.invalid/');
   await at('payee').fill('甲');
   await wait('bankAccount', primary.bankAccount);
+  await at('oa-bank-name').fill('示例清算中心');
+  assert.ok(await at('confirmed').isDisabled());
+  await at('oa-bank-checked').check();
   await at('confirmed').check();
   await at('payee').fill('不存在');
+  assert.equal(await at('oa-bank-name').inputValue(), '');
+  assert.equal(await at('oa-bank-checked').isChecked(), false);
   assert.equal(await at('bankAccount').inputValue(), '');
   assert.equal(await at('confirmed').isChecked(), false);
   await at('bankName').fill('补填支行');
@@ -136,6 +141,11 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await at('bank-choice').selectOption('1');
   assert.equal(await at('bankAccount').inputValue(), other.bankAccount);
   assert.equal(await at('bankCode').inputValue(), other.bankCode);
+  await at('oa-bank-name').fill('示例乙地清算中心');
+  await at('oa-bank-checked').check();
+  await at('oa-bank-name').fill('示例总行清算中心');
+  assert.ok(await at('confirmed').isDisabled());
+  await at('oa-bank-checked').check();
   await at('confirmed').check();
   assert.equal(await page.getByRole('checkbox', { name: /仅勾选票夹已有发票/ }).count(), 0);
   await at('run').click();
@@ -149,6 +159,9 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.match(output.at(-1), /^\[第 1 单\] 提交成功/);
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
   assert.equal(calls[0].fields.bankCode, other.bankCode);
+  assert.equal(calls[0].fields.bankName, other.bankName);
+  assert.equal(calls[0].fields.oaBankName, '示例总行清算中心');
+  assert.equal(await at('oa-bank-name').inputValue(), '');
   assert.equal(calls[0].fields.payee, '乙');
   assert.equal(calls[0].fields.notes, '人工复核的说明');
   assert.equal(calls[0].fields.order, 'SAMPLE-NEW');

@@ -282,6 +282,13 @@ test('local server requires confirmation, prepares both invoice destinations and
   for (const bankAccount of ['0', '', '0.123', '1e19', 42]) assert.equal((await send({ bankManual: true, bankAccount })).status, 400);
   assert.equal((await send({ bankName: '' })).status, 400);
   assert.equal((await send({ bankCode: '123' })).status, 400);
+  const approved = { oaBankName: '示例总行清算中心', oaBankConfirmed: true };
+  assert.equal((await send({ ...approved, oaBankConfirmed: false })).status, 400);
+  assert.equal((await send({ ...approved, bankManual: true })).status, 400);
+  assert.equal((await send({ ...approved, bankAccount: '1111111' })).status, 400);
+  assert.equal((await send({ ...approved, bankCode: '123456789012' })).status, 400);
+  options = [{ ...bank, bankCode: '' }];
+  assert.equal((await send({ ...approved, bankCode: '' })).status, 400);
   options = [];
   assert.equal((await send()).status, 400);
   options = [bank, { ...bank, bankAccount: '123456789' }];

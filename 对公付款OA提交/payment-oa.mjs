@@ -327,7 +327,8 @@ async function bankLine(page) {
 }
 
 async function checkBank(page, origin, fields, { fill = false } = {}) {
-  const { bankName, bankCode, bankAccount, payee } = fields;
+  const { bankCode, bankAccount, payee, oaBankName } = fields;
+  const bankName = oaBankName || fields.bankName;
   const bank = page.locator('[data-fieldmark="field10980"]');
   const account = visible(page.locator(accountSelector));
   const started = Date.now();
@@ -359,10 +360,10 @@ async function checkBank(page, origin, fields, { fill = false } = {}) {
       readySince ||= Date.now();
     } else {
       readySince = 0;
-      if (fill && names.length && !current && !wroteAccount) {
+      if (fill && names.length && !current && !wroteAccount && (!oaBankName || codes.includes(bankCode))) {
         await fillText(page, accountSelector, bankAccount, 'bankAccount');
         wroteAccount = true;
-      } else if (fill && names.length && bankCode && !codes.length && !wroteCode && Date.now() - started >= 500 &&
+      } else if (fill && !oaBankName && names.length && bankCode && !codes.length && !wroteCode && Date.now() - started >= 500 &&
           await input.count() === 1 && await input.isEditable({ timeout: CONTROL_TIMEOUT })) {
         // Never alter hidden fields, existing values or readonly OA linkage.
         if (!(await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim()) {
@@ -384,7 +385,8 @@ async function fillBank(page, origin, fields) {
   if (fields.bankCode && (await bankLine(page)).codes.some(code => code !== fields.bankCode)) {
     throw new Error('OA 收款银行行号已有其他内容，原值已保留。');
   }
-  await chooseLookup(page, 'field10980', /银行|开户行|联行|支行/, fields.bankName, fields.bankCode);
+  if (fields.oaBankName && !fields.bankCode) throw new Error('使用本单 OA 显示名需要完整行号。');
+  await chooseLookup(page, 'field10980', /银行|开户行|联行|支行/, fields.oaBankName || fields.bankName, fields.bankCode);
   await checkBank(page, origin, fields, { fill: true });
 }
 
@@ -486,6 +488,7 @@ async function fillFields(page, origin, fields, hasInvoices, progress) {
       filled.push('收款银行名称', '收款账号');
       if (fields.bankCode) {
         filled.push('收款银行行号');
+        if (fields.oaBankName) manual.push('本次使用已确认的 OA 银行显示名，请复核收款银行和账号');
         progress('收款银行名称、收款账号和收款银行行号已回读核对。');
       } else {
         manual.push('维度表未提供有效行号，请核对收款银行行号');

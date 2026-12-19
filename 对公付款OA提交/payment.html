@@ -179,6 +179,14 @@
               <input id="bank-checked" type="checkbox">
               <span>我已核对手工补充或修改的银行名称和完整账号。</span>
             </label>
+            <div id="oa-bank-review" class="field full" hidden>
+              <label for="oa-bank-name">本单已核实的 OA 银行显示名（可选）</label>
+              <input id="oa-bank-name" autocomplete="off" maxlength="100" placeholder="仅在行号一致、OA 名称不同时填写本单确认的全名">
+              <label id="oa-bank-check" class="confirm" hidden>
+                <input id="oa-bank-checked" type="checkbox">
+                <span>我已核实这两个名称对应同一收款行号，仅本次使用上述 OA 显示名。</span>
+              </label>
+            </div>
           </div>
           <div class="field">
             <label for="date">要求付款日期</label>
