@@ -11,6 +11,8 @@ test('folder preview, contract edits, account choices and confirmation stay with
   t.after(() => rm(dir, { recursive: true, force: true }));
   const primary = { bankName: '样本甲支行', bankAccount: '000012345678901234567', bankCode: '123456789012' };
   const other = { bankName: '样本乙支行', bankAccount: '000712345678901234567', bankCode: '987654321012' };
+  const byCode = { bankName: '', bankAccount: '000912345678901234567', bankCode: '123456789013' };
+  const banks = { 甲: [primary], 乙: [primary, other, { ...byCode, bankCode: '' }], 丙: [byCode] };
   const calls = [];
   const output = [];
   const server = await startPaymentServer({
@@ -19,12 +21,10 @@ test('folder preview, contract edits, account choices and confirmation stay with
     parsePayables: async () => [{ number: 'AP00042/AP00050', supplier: '乙', grossCents: 2100 }],
     prepare: async (_, input) => {
       calls.push(input);
-      return { scanVerified: true, invoiceCount: 1, attachmentNames: input.attachments.map(f => f.name), manual: [], message: '已核对' };
+      return { scanVerified: true, invoiceCount: 1, attachmentNames: input.attachments.map(f => f.name),
+        selectedBankName: '示例总行清算中心', manual: [], message: '已核对' };
     },
-    findBank: async payee => ({
-      options: payee === '甲' ? [primary] : payee === '乙' ? [primary, other] : [],
-      warnings: [],
-    }),
+    findBank: async payee => ({ options: banks[payee] ?? [], warnings: [] }),
     parseContract: async () => ({
       supplier: '甲',
       isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [], prepayment: '否',
@@ -61,12 +61,12 @@ test('folder preview, contract edits, account choices and confirmation stay with
     const path = new URL(req.url()).pathname;
     if (/^\/api\/(invoice|payable|contract|bank)$/.test(path)) previews.push(path);
   });
-  const load = async name => {
+  const load = async (name, invoiceDate = '2026-12-09') => {
     const folder = join(dir, name);
     await mkdir(folder);
     await writeFile(join(folder, '合同.pdf'), 'sample');
     await writeFile(join(folder, '套打_应付单_示例.XLS'), 'sample AP');
-    await writeFile(join(folder, '发票.xml'), '<Invoice><InvoiceDate>2026-12-09</InvoiceDate></Invoice>');
+    await writeFile(join(folder, '发票.xml'), `<Invoice><InvoiceDate>${invoiceDate}</InvoiceDate></Invoice>`);
     await at('folder').setInputFiles(folder);
   };
   await load('已提交OA');
@@ -120,13 +120,22 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await at('oaUrl').fill('https://oa.example.invalid/');
   await at('payee').fill('甲');
   await wait('bankAccount', primary.bankAccount);
-  await at('oa-bank-name').fill('示例清算中心');
+  assert.equal(await page.locator('#oa-bank-name, #oa-bank-checked').count(), 0);
+  assert.ok(await at('bank-review').isHidden());
+  await at('confirmed').check();
+  await at('bankName').fill('');
+  assert.equal(await at('bankCode').inputValue(), '');
+  assert.ok(await at('bank-review').isVisible());
+  await at('bank-checked').check();
   assert.ok(await at('confirmed').isDisabled());
-  await at('oa-bank-checked').check();
+  await at('bankName').fill(primary.bankName);
+  await at('bankAccount').fill('123456789');
+  assert.equal(await at('bankCode').inputValue(), '');
+  assert.ok(await at('confirmed').isDisabled());
+  await at('bank-checked').check();
   await at('confirmed').check();
   await at('payee').fill('不存在');
-  assert.equal(await at('oa-bank-name').inputValue(), '');
-  assert.equal(await at('oa-bank-checked').isChecked(), false);
+  assert.equal(await at('bank-checked').isChecked(), false);
   assert.equal(await at('bankAccount').inputValue(), '');
   assert.equal(await at('confirmed').isChecked(), false);
   await at('bankName').fill('补填支行');
@@ -138,18 +147,21 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await at('bank-choice').waitFor();
   assert.ok(await at('confirmed').isDisabled());
   assert.equal(await at('bankName').inputValue(), '');
+  await at('bank-choice').selectOption('2');
+  assert.ok(await at('bank-review').isVisible());
+  await at('bank-checked').check();
+  assert.ok(await at('confirmed').isDisabled());
   await at('bank-choice').selectOption('1');
   assert.equal(await at('bankAccount').inputValue(), other.bankAccount);
   assert.equal(await at('bankCode').inputValue(), other.bankCode);
-  await at('oa-bank-name').fill('示例乙地清算中心');
-  await at('oa-bank-checked').check();
-  await at('oa-bank-name').fill('示例总行清算中心');
-  assert.ok(await at('confirmed').isDisabled());
-  await at('oa-bank-checked').check();
+  assert.ok(await at('bank-review').isHidden());
+  assert.ok(await at('run').isDisabled());
   await at('confirmed').check();
   assert.equal(await page.getByRole('checkbox', { name: /仅勾选票夹已有发票/ }).count(), 0);
   await at('run').click();
   await page.getByText(/已勾选并核对 1 张发票/).waitFor();
+  assert.match(await at('result').innerText(), /示例总行清算中心/);
+  assert.doesNotMatch(output.join('\n'), /示例总行清算中心/);
   await second.reload();
   await second.getByText(/已勾选并核对 1 张发票/).waitFor();
   assert.equal(calls.length, 1);
@@ -160,8 +172,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
   assert.equal(calls[0].fields.bankCode, other.bankCode);
   assert.equal(calls[0].fields.bankName, other.bankName);
-  assert.equal(calls[0].fields.oaBankName, '示例总行清算中心');
-  assert.equal(await at('oa-bank-name').inputValue(), '');
+  assert.ok(!Object.hasOwn(calls[0].fields, 'oaBankName'));
   assert.equal(calls[0].fields.payee, '乙');
   assert.equal(calls[0].fields.notes, '人工复核的说明');
   assert.equal(calls[0].fields.order, 'SAMPLE-NEW');
@@ -170,6 +181,19 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(calls[0].payable.display, 'AP00042/AP00050');
   assert.equal(calls[0].payable.number, '');
   assert.deepEqual(calls[0].attachments.map(file => file.name), ['合同.pdf', '发票.xml']);
+  await load('第二组', '2026-12-10');
+  await wait('bankAccount', primary.bankAccount);
+  await at('payee').fill('丙');
+  await wait('bankCode', byCode.bankCode);
+  assert.equal(await at('bankName').inputValue(), '');
+  assert.ok(await at('bank-review').isHidden());
+  await at('confirmed').check();
+  await at('run').click();
+  await page.getByText(/已勾选并核对 1 张发票/).waitFor();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].fields.bankName, '');
+  assert.equal(calls[1].fields.bankCode, byCode.bankCode);
+  assert.equal(calls[1].fields.bankAccount, byCode.bankAccount);
   const next = await startPaymentServer({ settingsPath: join(dir, 'settings.json'), getContext: () => ({}) });
   t.after(() => next.close());
   const previousReads = previews.length;

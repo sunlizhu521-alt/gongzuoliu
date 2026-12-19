@@ -17,9 +17,9 @@ import { preparePayment } from './payment-oa.mjs';
 const configFile = fileURLToPath(new URL('./local/settings.json', import.meta.url));
 const textFields = [
   'payee', 'company', 'currency', 'date', 'order', 'contractAmount', 'notes', 'paymentAmount', 'prepayment', 'title',
-  'exchangeRate', 'bankName', 'bankAccount', 'bankCode', 'oaBankName',
+  'exchangeRate', 'bankName', 'bankAccount', 'bankCode',
 ];
-const fieldLimits = { notes: 4000, order: 300, oaBankName: 100 };
+const fieldLimits = { notes: 4000, order: 300 };
 
 function oaOrigin(input) {
   try {
@@ -49,8 +49,8 @@ async function validateFields(form, findBank) {
     throw new Error('汇率须为大于零的正数。');
   }
   fields.bankAccount = fields.bankAccount.replace(/\s+/gu, '');
-  if (!fields.bankName || !/^\d+$/.test(fields.bankAccount) || /^0+$/.test(fields.bankAccount)) {
-    throw new Error('请核对收款银行名称和完整的收款账号。');
+  if (!/^\d+$/.test(fields.bankAccount) || /^0+$/.test(fields.bankAccount)) {
+    throw new Error('请核对完整的收款账号。');
   }
   const { options } = await findBank(fields.payee);
   const matches = options.filter(row => row.bankName === fields.bankName && row.bankAccount === fields.bankAccount);
@@ -60,9 +60,11 @@ async function validateFields(form, findBank) {
       matches.filter(row => row.bankCode === fields.bankCode).length !== 1) {
     throw new Error('维度表中的银行信息已变化，请点击「重新匹配」并核对。');
   }
-  if (fields.oaBankName && (data.oaBankConfirmed !== true || data.bankManual === true ||
-      !/^\d{12}$/.test(fields.bankCode) || !/\p{L}/u.test(fields.oaBankName) || /[\r\n]/.test(fields.oaBankName))) {
-    throw new Error('仅限维度表完整匹配的账号及行号，请核实并勾选本单 OA 银行显示名。');
+  if (fields.bankCode && (!/^\d{12}$/.test(fields.bankCode) || /^0+$/.test(fields.bankCode))) {
+    throw new Error('请核对维度表中的收款银行行号。');
+  }
+  if (!fields.bankCode && !fields.bankName) {
+    throw new Error('缺少有效行号，请核对收款银行全名。');
   }
   if (fields.date) {
     const parsed = new Date(`${fields.date}T00:00:00Z`);

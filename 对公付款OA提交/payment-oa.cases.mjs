@@ -212,8 +212,9 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
           };
           continue;
         }
+        document.querySelector('#field6746').oninput = () => { window.nameAtAccountEntry ??= selected.textContent; };
         for (const row of dialog.querySelectorAll('tbody tr')) {
-          const [name, code] = banks[row.sectionRowIndex];
+          const [name, code, returnedName = name] = banks[row.sectionRowIndex];
           row.onclick = event => {
             if (window.bankQueries.at(-1) === name) pick(event);
           };
@@ -224,12 +225,13 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
             const line = document.querySelector('[data-fieldmark="field10971"]');
             const mode = ${JSON.stringify(bankMode)};
             const link = () => {
-              selected.textContent = name;
+              selected.textContent = returnedName;
               if (mode === 'blank' || mode === 'editable') return;
-              line.textContent = mode === 'conflict' ? '111111111111' : code;
+              line.textContent = mode === 'conflict' ? '111111111111' : mode === 'tail' ? code.slice(-4) : code;
             };
             if (mode === 'transition') {
               selected.textContent = code;
+              line.textContent = code;
               setTimeout(link, 450);
             } else if (mode === 'delayed') setTimeout(link, 350);
             else link();
@@ -560,13 +562,14 @@ for (const mode of [{ slowBank: true }, { existing: true, quickOnly: true }]) {
   });
 }
 
-for (const bankMode of ['blank', 'conflict', 'cleared']) {
+for (const bankMode of ['blank', 'conflict', 'tail', 'cleared']) {
   test('银行行号空白、冲突或联动清空时不上传 ' + bankMode, async t => {
     const context = await scenario(t, { bankMode });
     await assert.rejects(preparePayment(context, {
       oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
     }), /银行信息未核验.*行号/);
     const form = context.pages().find(p => p.url().includes('static4form/'));
+    if (bankMode === 'conflict' || bankMode === 'tail') assert.equal(await form.locator('#field6746').inputValue(), '');
     assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
   });
 }
@@ -582,6 +585,7 @@ for (const bankMode of ['editable', 'delayed', 'preselected', 'transition']) {
     assert.equal(await form.locator('[data-fieldmark=field10980] .ant-select-selection__choice__content').innerText(), fields.bankName);
     assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
     assert.equal(await form.locator('[data-fieldmark=field10971]').evaluate(e => e.querySelector('input')?.value ?? e.textContent), fields.bankCode);
+    if (bankMode === 'transition') assert.equal(await form.evaluate(() => window.nameAtAccountEntry), fields.bankName);
   });
 }
 
@@ -591,72 +595,82 @@ test('银行行号分组显示和全角数字与原始维度表逐位一致', as
   assert.ok(result.filled.includes('收款银行行号'));
 });
 
-test('无维度表行号时单列人工核对项', async t => {
-  const context = await scenario(t);
+test('无维度表行号时只选精确全名并单列行号人工核对项', async t => {
+  const context = await scenario(t, { bankOptions: [
+    [fields.bankName + '营业部', '999999999999'], [fields.bankName, fields.bankCode],
+  ] });
   const result = await preparePayment(context, { oaUrl, fields: { ...fields, bankCode: '' }, invoices: [], attachments: [] });
   const form = context.pages().find(p => p.url().includes('static4form/'));
   assert.equal(await form.evaluate(() => window.bankQueries[0]), fields.bankName);
+  assert.equal(await form.locator('[data-fieldmark=field10980] .ant-select-selection__choice__content').innerText(), fields.bankName);
+  assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
   assert.ok(!result.filled.includes('收款银行行号'));
   assert.ok(result.manual.some(m => m.includes('行号')));
 });
 
-const confirmedBank = { ...fields, oaBankName: '样例银行甲地清算中心' };
+for (const [bankName, returnedName] of [
+  [fields.bankName, '示例银行甲地清算中心'], [fields.bankName, '示例银行乙地分行'], ['', '示例银行丙地分行'],
+]) {
+  test('行号唯一时直接采用 OA 返回的银行名称 ' + returnedName, async t => {
+    const context = await scenario(t, { bankOptions: [['列表简称', fields.bankCode, returnedName]], codeOnly: true });
+    const result = await preparePayment(context, { oaUrl, fields: { ...fields, bankName }, invoices: [], attachments: [] });
+    const form = context.pages().find(p => p.url().includes('static4form/'));
+    assert.equal(await form.evaluate(() => window.bankQueries[0]), fields.bankCode);
+    assert.deepEqual(await form.evaluate(() => window.bankPicks), [['dblclick', true, fields.bankCode]]);
+    assert.equal(result.selectedBankName, returnedName);
+    assert.equal(await form.locator('[data-fieldmark=field10980] .ant-select-selection__choice__content').innerText(), returnedName);
+    assert.equal(await form.locator('[data-fieldmark=field10971]').innerText(), fields.bankCode);
+    assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
+    assert.ok(result.filled.includes('收款账号'));
+    assert.ok(!result.manual.some(item => /银行名称|银行显示名|清算中心/.test(item)));
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}
 
-test('本单已确认的 OA 清算中心名称和联动行号均相符才回填账号', async t => {
-  const context = await scenario(t, { bankOptions: [[confirmedBank.oaBankName, fields.bankCode]], codeOnly: true });
-  const result = await preparePayment(context, { oaUrl, fields: confirmedBank, invoices: [], attachments: [] });
+test('不同银行名且未联动行号时，不自行补号或填写账号', async t => {
+  const context = await scenario(t, { bankOptions: [['示例银行清算中心', fields.bankCode]], bankMode: 'editable' });
+  await assert.rejects(preparePayment(context, {
+    oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
+  }), /银行信息未核验.*行号/);
   const form = context.pages().find(p => p.url().includes('static4form/'));
   assert.deepEqual(await form.evaluate(() => window.bankPicks), [['dblclick', true, fields.bankCode]]);
-  assert.equal(await form.locator('[data-fieldmark=field10980] .ant-select-selection__choice__content').innerText(), confirmedBank.oaBankName);
-  assert.equal(await form.locator('[data-fieldmark=field10971]').innerText(), fields.bankCode);
-  assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
-  assert.ok(result.filled.includes('收款账号'));
+  assert.equal(await form.locator('#field10971').inputValue(), '');
+  assert.equal(await form.locator('#field6746').inputValue(), '');
   assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
 });
 
-for (const [bankMode, name] of [['editable', confirmedBank.oaBankName], ['linked', '样例银行乙地清算中心']]) {
-  test('本单已确认的清算中心，' + (bankMode === 'editable' ? '行号未联动不代填行号' : '返回名称与确认值不符') + '，不填账号、不上传', async t => {
-    const context = await scenario(t, { bankMode, bankOptions: [[name, fields.bankCode]], codeOnly: true });
+for (const returnedName of ['', fields.bankCode]) {
+  test('银行行号已联动但名称' + (returnedName ? '仅为数字' : '为空') + '，不填账号、不上传', async t => {
+    const context = await scenario(t, { bankOptions: [[fields.bankName, fields.bankCode, returnedName]], codeOnly: true });
     await assert.rejects(preparePayment(context, {
-      oaUrl, fields: confirmedBank, invoices: [], attachments: [file('合同.pdf')],
+      oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
     }), /银行信息未核验/);
     const form = context.pages().find(p => p.url().includes('static4form/'));
     assert.deepEqual(await form.evaluate(() => window.bankPicks), [['dblclick', true, fields.bankCode]]);
-    if (bankMode === 'editable') assert.equal(await form.locator('#field10971').inputValue(), '');
     assert.equal(await form.locator('#field6746').inputValue(), '');
     assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
   });
 }
 
-for (const duplicate of [false, true]) {
-  test(duplicate ? '两家银行行号相同不选择、不上传' : '双击行号后银行名称回读冲突时不填账号、不上传', async t => {
-    const bankOptions = [['另一家银行支行', fields.bankCode]];
-    if (duplicate) bankOptions.push([fields.bankName, fields.bankCode]);
-    const context = await scenario(t, { bankOptions, shortName: true, codeOnly: true });
+for (const [reason, bankOptions] of [
+  ['行号不符', [[fields.bankName, '999999999999']]],
+  ['仅有尾号', [[fields.bankName, fields.bankCode.slice(-4)]]],
+  ['同名同号', [[fields.bankName, fields.bankCode], [fields.bankName, fields.bankCode]]],
+  ['异名同号', [['另一家银行支行', fields.bankCode], [fields.bankName, fields.bankCode]]],
+]) {
+  test('银行查询结果' + reason + '时不选行、不填账号、不上传', async t => {
+    const context = await scenario(t, { bankOptions, codeOnly: true });
     const steps = [];
     await assert.rejects(preparePayment(context, {
       oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
     }, message => steps.push(message)), error => {
-      assert.match(error.message, duplicate ? /银行信息未核验.*行号未唯一/ : /银行信息未核验.*另一家银行支行.*尾号 8901/);
+      assert.match(error.message, bankOptions.length > 1 ? /银行信息未核验.*行号未唯一/ : /银行信息未核验/);
       assert.ok(!error.message.includes(fields.bankCode));
       return true;
     });
     assert.doesNotMatch(steps.join(' '), /另一家银行支行|8901|012345678901/);
     const form = context.pages().find(p => p.url().includes('static4form/'));
     assert.equal(await form.evaluate(() => window.bankQueries[0]), fields.bankCode);
-    assert.deepEqual(await form.evaluate(() => window.bankPicks), duplicate ? [] : [['dblclick', true, fields.bankCode]]);
-    assert.equal(await form.locator('#field6746').inputValue(), '');
-    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
-  });
-}
-
-for (const codes of [['999999999999'], [fields.bankCode, fields.bankCode]]) {
-  test('同名银行行号不对或重复时不填账号、不上传 ' + codes.length, async t => {
-    const context = await scenario(t, { bankOptions: codes.map(code => [fields.bankName, code]) });
-    await assert.rejects(preparePayment(context, {
-      oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
-    }), /银行信息未核验/);
-    const form = context.pages().find(p => p.url().includes('static4form/'));
     assert.deepEqual(await form.evaluate(() => window.bankPicks), []);
     assert.equal(await form.locator('#field6746').inputValue(), '');
     assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });

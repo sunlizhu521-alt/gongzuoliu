@@ -47,6 +47,24 @@ test('looks up by normalized full name, keeps account text, deduplicates equival
   assert.match(result.warnings.join(''), /多组/);
 });
 
+test('同行号同账号的名称差异不要求重选，账号或行号不同仍分开', async t => {
+  const { read, set } = await fixture(t);
+  const row = [null, null, good[2], good[3], account];
+  await set([headers, row]);
+  assert.deepEqual(await read(), {
+    options: [{ bankName: '', bankCode: good[3], bankAccount: account }], warnings: [],
+  });
+  const otherName = [null, '示例清算中心', good[2], good[3], account];
+  await set([headers, good, otherName, row]);
+  assert.deepEqual(await read(), {
+    options: [{ bankName: branch, bankCode: good[3], bankAccount: account }], warnings: [],
+  });
+  await set([headers, good, [...otherName.slice(0, 4), '0001234'], [...row.slice(0, 3), '001234567891', account]]);
+  const result = await read();
+  assert.equal(result.options.length, 3);
+  assert.match(result.warnings.join(''), /多组/);
+});
+
 test('只接受行号列的完整 12 位数字，不补零、不取公式缓存、不恢复数字账号', async t => {
   const { read, set } = await fixture(t);
   for (const [xml, expected] of [

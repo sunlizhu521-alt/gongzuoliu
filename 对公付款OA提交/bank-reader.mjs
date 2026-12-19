@@ -121,14 +121,15 @@ export async function lookupBank(payee, path = defaultPath) {
     const bankName = /[\p{L}]/u.test(bank) && !/^(?:无|待定|暂无|待补充|N\/A|null)$/i.test(bank) ? bank : '';
     const bankAccount = /^\d+$/.test(account) && /[1-9]/.test(account) ? account : '';
     const bankCode = /^\d{12}$/.test(code) && /[1-9]/.test(code) ? code : '';
-    const key = JSON.stringify([compact(bankName), bankAccount, bankCode]);
+    // With a verified code and account, different labels describe the same payment choice.
+    const key = JSON.stringify([bankCode && bankAccount ? '' : compact(bankName), bankAccount, bankCode]);
     if (!matches.has(key)) matches.set(key, { bankName, bankAccount, bankCode });
   }
   if (!matches.size) return missing('维度表未精确匹配收款单位全称，请核对名称或手工填写银行和账号。');
   const options = [...matches.values()];
   const warnings = [];
   if (options.length > 1) warnings.push('收款单位对应多组银行信息，请选择并核对本次收款账号。');
-  if (options.some(option => !option.bankName)) warnings.push('收款银行名称为空或格式异常，请核对补全。');
+  if (options.some(option => !option.bankName && !option.bankCode)) warnings.push('收款银行名称和有效行号均缺失，请核对补全。');
   if (options.some(option => !option.bankAccount)) warnings.push('收款账号缺失或无法确认完整数字，请按原始账号核对补全。');
   if (options.some(option => !option.bankCode)) warnings.push('收款银行行号为空或不是有效的 12 位数字，请核对维度表。');
   return { options, warnings };
