@@ -562,7 +562,7 @@ async function uploadAttachments(page, origin, attachments, beforeSend) {
   return names;
 }
 
-async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress) {
+async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, beforeSend, progress, existingInvoicesOnly) {
   await assertNewForm(page, origin);
   const scan = await requireOne(visible(page.locator('#oTable0_locked').getByText('发票扫描', { exact: true })), '没有找到采购明细的「发票扫描」入口。');
   await scan.click({ timeout: CONTROL_TIMEOUT });
@@ -586,6 +586,9 @@ async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, b
     if (frame.isDetached() || !await frameElement.isVisible()) throw new Error('无法确认票夹窗口，请在 OA 核对。');
   };
   async function upload(missing) {
+    if (existingInvoicesOnly) {
+      throw new Error('本次只引用票夹已有发票，未查到可核验的对应发票。未重新录入，请保留当前表单核对。');
+    }
     await checkPicker();
     await entry.click({ timeout: CONTROL_TIMEOUT });
     const input = frame.locator('input[type="file"][multiple]');
@@ -771,7 +774,7 @@ async function watchSubmission(page, report) {
   page.once('close', finish);
 }
 
-export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable, onSubmission },
+export async function preparePayment(context, { oaUrl, fields, invoices, invoiceDetails = [], attachments, payable, onSubmission, existingInvoicesOnly = false },
     onProgress = () => {}, findExpense = lookupExpense) {
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
@@ -798,12 +801,12 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   let imported = 0;
   const invoiceReceipts = [];
   if (invoices.length) {
-    progress('正在打开 OA 发票扫描窗口。');
+    progress(existingInvoicesOnly ? '正在查找票夹已有发票，本次只引用，查不到即暂停。' : '正在打开 OA 发票扫描窗口。');
     const expected = await startInvoiceScan(page, url.origin, invoices, invoiceDetails, fields.payee,
       count => {
         imported = count;
         beforeSend(`正在将缺少的 ${count} 张发票交给 OA 发票扫描识别。`);
-      }, progress);
+      }, progress, existingInvoicesOnly);
     invoiceReceipts.push(`新录入 ${imported} 张，引用已有 ${expected.size - imported} 张`);
     for (const [number, amount] of expected) invoiceReceipts.push(`尾号 ${number.slice(-5)}，${formatCents(amount)} 元`);
     filled.push('发票扫描与勾选');

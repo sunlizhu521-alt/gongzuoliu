@@ -36,6 +36,7 @@ async function validateFields(form, findBank) {
   if (typeof raw !== 'string' || raw.length > 12_000) throw new Error('申请信息格式无效。');
   const data = JSON.parse(raw);
   if (data?.confirmed !== true) throw new Error('请核对本单尚未提交，并确认允许上传。');
+  if ('existingInvoicesOnly' in data && typeof data.existingInvoicesOnly !== 'boolean') throw new Error('票夹引用选项无效。');
   const oaUrl = oaOrigin(data.oaUrl);
   if (!oaUrl) throw new Error('请输入公司 OA 地址。');
   const fields = {};
@@ -76,7 +77,7 @@ async function validateFields(form, findBank) {
   if ([fields.contractAmount, fields.paymentAmount].some(value => value && !amount.test(value))) throw new Error('请核对金额，填写最多两位小数。');
   if (fields.paymentAmount && Number(fields.paymentAmount) === 0) throw new Error('本次付款金额应大于零。');
   if (fields.prepayment && !['是', '否'].includes(fields.prepayment)) throw new Error('请核对是否为预付款。');
-  return { oaUrl, fields };
+  return { oaUrl, fields, existingInvoicesOnly: data.existingInvoicesOnly === true };
 }
 
 async function readBytes(request, limit) {

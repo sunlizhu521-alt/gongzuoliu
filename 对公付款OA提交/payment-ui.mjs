@@ -8,6 +8,7 @@ const folder = $('folder');
 const groups = $('groups');
 const details = $('details');
 const confirmed = $('confirmed');
+const existingInvoicesOnly = $('existing-invoices-only');
 const run = $('run');
 const status = $('status');
 const result = $('result');
@@ -195,6 +196,7 @@ function syncControls() {
   confirmed.disabled = details.disabled || !bankReady || uploadProblems(eligibleEntries()).length > 0
     || Boolean(fileRows.querySelector('[data-edited]'));
   run.disabled = confirmed.disabled || !confirmed.checked;
+  existingInvoicesOnly.disabled = details.disabled;
   for (const control of fileRows.querySelectorAll('input,select,button')) {
     control.disabled = frozen || control.dataset.excluded === 'true';
   }
@@ -411,6 +413,8 @@ function openGroup(index) {
   $('date-hint').textContent = '';
   $('payable-number').value = $('payable-hint').textContent = '';
   active = drafts[index] ?? null;
+  existingInvoicesOnly.checked = false;
+  $('invoice-options').open = false;
   for (const name of fields) $(name).value = active?.values[name] ?? '';
   gross.value = '';
   confirmed.checked = false;
@@ -471,6 +475,10 @@ details.addEventListener('input', () => {
   confirmed.checked = false;
   syncControls();
 });
+existingInvoicesOnly.addEventListener('change', () => {
+  confirmed.checked = false;
+  syncControls();
+});
 confirmed.addEventListener('change', syncControls);
 
 form.addEventListener('submit', async event => {
@@ -481,6 +489,7 @@ form.addEventListener('submit', async event => {
   const bank = selectedBank();
   data.append('fields', JSON.stringify({
     ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked,
+    existingInvoicesOnly: existingInvoicesOnly.checked,
     bankCode: bank?.bankCode || '', bankManual: !bank && bankChecked.checked, bankChosen: bankOptions.length > 1,
   }));
   for (const item of eligibleEntries()) {

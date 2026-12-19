@@ -54,6 +54,7 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
     <div id="list" hidden>
       <input type="text" placeholder="请输入搜索内容">
       ${table(tickets, true)}
+      <div id="no-results" hidden>暂无数据</div>
       <div id="selected"></div><div id="total"></div>
       <button id="cancel">取消</button><button id="confirm">确定</button>
     </div>
@@ -64,7 +65,8 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
       const result = document.querySelector('#result');
       const list = document.querySelector('#list');
       const entry = document.querySelector('#import');
-      document.querySelector('#entry').onclick = () => { entry.hidden = false; };
+      window.entryClicks = 0;
+      document.querySelector('#entry').onclick = () => { window.entryClicks++; entry.hidden = false; };
       document.querySelector('#start').onclick = () => {
         window.scans.push([...document.querySelector('input').files].map(file => file.name));
         setTimeout(() => { entry.hidden = true; result.hidden = false; }, 100);
@@ -101,6 +103,7 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
       const search = list.querySelector('[type=text]');
       function filter() {
         rows.forEach(row => { row.hidden = !identities.get(row).includes(search.value); });
+        document.querySelector('#no-results').hidden = rows.some(row => !row.hidden);
       }
       search.onkeydown = event => { if (event.key === 'Enter') filter(); };
       result.querySelector('button').onclick = () => {
@@ -693,6 +696,32 @@ test('stops before upload when bank account conflicts', async t => {
 });
 
 const payment = { oaUrl, fields, invoices: [file('A.pdf'), file('B.pdf')], invoiceDetails, attachments: [] };
+
+for (const found of [false, true]) {
+  test('只引用已有发票，' + (found ? '核对票号并回读七项费用归属' : '只有同额异号票时停止'), async t => {
+    const bill = { ...invoiceDetails[0], seller: fields.payee };
+    const context = await scenario(t, { existing: true, tickets: found ? [unrelated, bill] : [unrelated] });
+    const running = preparePayment(context, {
+      ...payment, existingInvoicesOnly: true, fields: { ...fields, paymentAmount: '142.50' },
+      invoices: [file('票.pdf')], invoiceDetails: [bill], attachments: [file('合同.pdf'), file('票.pdf')],
+    }, undefined, async () => ({ values: profile, count: 2 }));
+    const result = found ? await running : await assert.rejects(running, /只引用/);
+    const form = context.pages().find(page => page.url().includes('static4form/'));
+    const frame = form.frames().find(frame => frame.url() === trustedScanner);
+    assert.equal(await frame.evaluate(() => window.entryClicks), 0);
+    assert.deepEqual(await frame.evaluate(() => window.scans), []);
+    assert.deepEqual(await frame.evaluate(() => window.steps), found ? ['picker'] : []);
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 2 });
+    assert.deepEqual(await form.locator('.wea-upload-list a').evaluateAll(links => links.map(a => a.title)), ['合同.pdf', '票.pdf']);
+    assert.equal(await form.evaluate(() => window.uploadOverlap || window.scanOpenedDuringUpload), false);
+    if (!found) return;
+    assert.deepEqual(result.invoiceReceipts, ['新录入 0 张，引用已有 1 张', '尾号 11111，142.50 元']);
+    assert.deepEqual(await form.locator('[data-fieldmark^="field10270_"]').allTextContents(), [bill.number]);
+    const selected = id => form.locator('[data-fieldmark="field' + id + '_0"] .ant-select-selection__choice__content').innerText();
+    assert.deepEqual(await Promise.all(['8294','8290','8291','8292','8293','9811','8295'].map(selected)), Object.values(profile));
+    assert.ok(result.filled.some(item => item.includes('费用归属')));
+  });
+}
 
 for (const [name, options] of [
   ['七项完整回读', {}],

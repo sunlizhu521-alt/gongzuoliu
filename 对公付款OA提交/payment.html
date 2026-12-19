@@ -229,9 +229,16 @@
 
       <section class="panel" aria-label="运行确认">
         <p class="hint" style="margin-bottom:12px">应付单只在本机取号，不随普通附件上传。费用归属参考本人在同一公司的货品采购归档单。费用科目默认选「材料采购」，同一收款单位有明确历史科目时沿用，科目冲突时请在 OA 核对填写。</p>
+        <details id="invoice-options">
+          <summary>已录入发票的重测选项</summary>
+          <label class="confirm" for="existing-invoices-only">
+            <input id="existing-invoices-only" type="checkbox" autocomplete="off" disabled>
+            <span>本次只引用已有发票，查不到就暂停，不重新录入。普通附件仍会上传。</span>
+          </label>
+        </details>
         <label class="confirm" for="confirmed">
           <input id="confirmed" name="confirmed" type="checkbox" required disabled>
-          <span>我已核对本单尚未提交，允许把资料上传至公司 OA。助手先在我的票夹（inc.mypiaojia.com）按票号查找本单发票，缺票时自动录入并确认识别结果，再勾选对应发票并确定引用。填完停在 OA，不保存、不提交。</span>
+          <span>我已核对本单尚未提交，允许把资料上传至公司 OA。助手先在我的票夹（inc.mypiaojia.com）按票号查找并引用发票。缺票时默认自动录入并确认识别结果，选择「只引用」时缺票即停。填完停在 OA，不保存、不提交。</span>
         </label>
         <div class="actions">
           <p id="status" role="status">正在连接本机助手…</p>

@@ -91,7 +91,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(await at('exchangeRate').inputValue(), '1');
   const detail = '\n001（样例配件） 7个，含税单价3.00元/个，金额21.00元。';
   assert.equal(await at('notes').inputValue(), '12月合同，共1个物料编码，总数量7个，总金额21.00元。' + detail);
-  await page.locator('details summary').click();
+  await page.locator('details summary').filter({ hasText: 'SAMPLE20261201' }).click();
   assert.match(await page.locator('details li').innerText(), /001\s+样例配件\s+7个\s+含税单价 3.00 元\s+21.00 元/);
   await page.getByLabel('合同.pdf 合同编号').fill('SAMPLE-NEW');
   await page.getByLabel('合同.pdf 签署月份').fill('2026-10');
@@ -158,6 +158,11 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.ok(await at('run').isDisabled());
   await at('confirmed').check();
   assert.equal(await page.getByRole('checkbox', { name: /仅勾选票夹已有发票/ }).count(), 0);
+  assert.equal(await at('existing-invoices-only').isChecked(), false);
+  await page.getByText('已录入发票的重测选项').click();
+  await at('existing-invoices-only').check();
+  assert.ok(await at('run').isDisabled());
+  await at('confirmed').check();
   await at('run').click();
   await page.getByText(/已勾选并核对 1 张发票/).waitFor();
   assert.match(await at('result').innerText(), /示例总行清算中心/);
@@ -170,6 +175,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   calls[0].onSubmission('提交成功，已收到本单 OA 提交成功回执。');
   assert.match(output.at(-1), /^\[第 1 单\] 提交成功/);
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
+  assert.equal(calls[0].existingInvoicesOnly, true);
   assert.equal(calls[0].fields.bankCode, other.bankCode);
   assert.equal(calls[0].fields.bankName, other.bankName);
   assert.ok(!Object.hasOwn(calls[0].fields, 'oaBankName'));
@@ -192,6 +198,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await page.getByText(/已勾选并核对 1 张发票/).waitFor();
   assert.equal(calls.length, 2);
   assert.equal(calls[1].fields.bankName, '');
+  assert.equal(calls[1].existingInvoicesOnly, false);
   assert.equal(calls[1].fields.bankCode, byCode.bankCode);
   assert.equal(calls[1].fields.bankAccount, byCode.bankAccount);
   const next = await startPaymentServer({ settingsPath: join(dir, 'settings.json'), getContext: () => ({}) });
