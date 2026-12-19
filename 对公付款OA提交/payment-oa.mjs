@@ -176,58 +176,50 @@ async function bankOption(dialog, name, code) {
   const boxes = visible(dialog.getByRole('textbox').or(dialog.getByRole('searchbox')));
   const advanced = visible(dialog.getByText(/^\s*高\s*级\s*搜\s*索\s*$/));
   const submit = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
-  const rows = visible(dialog.getByRole('row'));
-  const names = rows.filter({ has: bankCell(dialog.page(), name) });
-  const matches = code ? names.filter({ has: bankCell(dialog.page(), code) }) : names;
+  const key = code || name;
+  if (code && (!/^\d{12}$/.test(code) || /^0+$/.test(code))) throw new Error('维度表收款银行行号无效');
+  // The list may abbreviate the branch. Check the returned name on the form.
+  const rows = visible(dialog.getByRole('row').or(dialog.locator('tbody > tr, tr.ant-table-row')))
+    .filter({ hasNot: dialog.page().locator('table') });
+  const matches = rows.filter({ has: bankCell(dialog.page(), key) });
   const waitForMatch = async timeout => {
     const found = await matches.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false);
     if (!found) return false;
     await visible(dialog.locator('.ant-spin-spinning, [aria-busy="true"]')).first()
       .waitFor({ state: 'hidden', ...controls });
-    if (await matches.count() !== 1) throw new Error('银行名称或行号无法唯一匹配');
+    if (await matches.count() !== 1) throw new Error(code ? '银行行号未唯一命中，请核对查询结果' : '银行全名未唯一命中');
     return true;
   };
   // OA renders the dialog frame before mounting its search controls.
   await boxes.or(advanced).or(matches).first().waitFor({ state: 'visible', timeout: 10000 })
     .catch(() => { throw new Error('银行查询窗口未加载出查询条件'); });
-  const target = async () => {
-    const named = bankCell(matches, name);
-    const links = matches.locator('a, .wea-url, [role="link"]');
-    if (await named.and(links).count() === 1) return named.and(links);
-    if (code && await bankCell(matches, code).and(links).count() === 1) return bankCell(matches, code).and(links);
-    return named.first();
-  };
+  const target = bankCell(matches, key).first();
   const quick = await boxes.count() === 1 ? boxes.first() :
-    visible(dialog.getByPlaceholder(/银行名称|关键字|关键词|快速搜索|搜索内容/));
-  if (code && await advanced.count() === 1) {
-    const label = visible(dialog.getByText(/^(?:收款)?(?:银行)?(?:联行号|行号)\s*[:：]?$/)
+    visible(dialog.getByPlaceholder(/关键字|关键词|快速搜索|搜索内容/));
+  if (code) {
+    const label = visible(dialog.getByText(/^(?:收款)?(?:银行|开户行)?(?:联行号|行号)\s*[:：]?$/)
       .and(dialog.locator(':not(thead, thead *)')));
-    if (!await label.count()) await advanced.click(controls);
     const line = visible(label.locator('xpath=ancestor::*[count(.//input[not(@type="hidden")])=1][1]')
-      .locator('input:not([type=hidden])'));
-    await line.first().waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+      .locator('input:not([type=hidden])').or(dialog.getByPlaceholder(/行号/)));
+    if (!await line.count() && await advanced.count() === 1) {
+      await advanced.click(controls);
+      await line.first().waitFor({ state: 'visible', timeout: 2500 }).catch(() => {});
+    }
     if (await line.count() === 1) {
       await line.fill(code, controls);
       if (await submit.count() === 1) await submit.click(controls);
       else await line.press('Enter', controls);
-      if (await waitForMatch(4500)) return target();
+      if (await waitForMatch(5000)) return target;
       if (await line.isVisible()) await line.fill('', controls);
     }
   }
-  let sawName = false;
   if (await quick.count() === 1) {
-    const byCode = code && /行号/.test(await quick.getAttribute('placeholder') ?? '');
-    const searches = !code ? [name] : byCode ? [code, name] : [name, code];
-    for (const value of searches) {
-      await quick.fill(value, controls);
-      await quick.press('Enter', controls);
-      if (await submit.count() === 1 && !await matches.count()) await submit.click(controls);
-      if (await waitForMatch(4500)) return target();
-      sawName ||= Boolean(await names.count());
-    }
-  } else if (await waitForMatch(5000)) return target();
-  if (sawName || await names.count()) throw new Error('找到同名银行，但未匹配到维度表行号');
-  throw new Error('未查到收款银行全名，请核对 OA 银行查询结果');
+    await quick.fill(key, controls);
+    await quick.press('Enter', controls);
+    if (await submit.count() === 1 && !await matches.count()) await submit.click(controls);
+  }
+  if (await waitForMatch(6500)) return target;
+  throw new Error(code ? '未查到完整收款银行行号，请核对 OA 查询结果' : '未查到收款银行全名，请核对 OA 银行查询结果');
 }
 
 async function detailOption(dialog, value) {
@@ -282,9 +274,16 @@ async function chooseLookup(page, field, dialogName, value, bankCode = '') {
     } else if (!await options.count() && await visible(dialog.getByRole('textbox')).count() === 1) {
       await queryLookup(dialog, value);
     }
-    const option = await requireOne(options, '未找到唯一的同名选项，请在 OA 核对');
-    await option.click({ timeout: CONTROL_TIMEOUT });
-    await dialog.waitFor({ state: 'hidden', timeout: CONTROL_TIMEOUT });
+    const option = await requireOne(options, '未找到唯一的对应选项，请在 OA 核对');
+    if (bank && bankCode) {
+      await option.dblclick({ timeout: CONTROL_TIMEOUT })
+        .catch(() => { throw new Error('未能双击选中对应行号的银行'); });
+      await dialog.waitFor({ state: 'hidden', timeout: CONTROL_TIMEOUT })
+        .catch(() => { throw new Error('双击行号后银行查询窗口仍未关闭'); });
+    } else {
+      await option.click({ timeout: CONTROL_TIMEOUT });
+      await dialog.waitFor({ state: 'hidden', timeout: CONTROL_TIMEOUT });
+    }
   } finally {
     if (await dialog.count() === 1) {
       const cancel = visible(dialog.getByRole('button', { name: /^\s*取\s*消\s*$/ }));
@@ -461,7 +460,8 @@ async function fillFields(page, origin, fields, hasInvoices, progress) {
     } else manual.push('汇率：先核对币种再填写');
   }
   if (fields.bankName || fields.bankAccount) {
-    progress('正在填写并回读收款银行名称、收款账号和收款银行行号。');
+    progress(fields.bankCode ? '正在按行号查询并双击选行，填写并回读收款银行名称、收款账号和收款银行行号。'
+      : '正在按全名查询并回读收款银行名称和收款账号。');
     if (!filled.includes('收款单位') || !fields.bankName || !fields.bankAccount) {
       throw new Error('未确认收款单位或银行信息，已暂停上传。请在 OA 核对。');
     }
