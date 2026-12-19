@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, parse } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkDraftReady, fillContractReview, isContractReviewUrl, saveContractReview, uploadContractAttachments } from './contract-form.mjs';
-import { MAX_CONTRACT_BYTES, readPurchaseContract } from './contract-document.mjs';
+import { ADVANCE_CONFLICT_NOTICE, MAX_CONTRACT_BYTES, readPurchaseContract, ZERO_ADVANCE } from './contract-document.mjs';
 import { parseOaUrl, stockOaNumber, validateContractInput } from './contract-input.mjs';
 import { draftReceipts, DraftSaveUncertainError } from './draft-receipts.mjs';
 import { launchOaBrowser } from './oa-browser.mjs';
@@ -111,6 +111,8 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   const workDirectory = await mkdtemp(join(tmpdir(), 'oa-contract-assistant-'));
   const receipts = draftReceipts(join(workDirectory, 'draft-receipts'));
   const preferences = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
+  const paymentConfirmations = await readFile(join(dirname(settingsPath), 'contract-payment-confirmations.json'), 'utf8')
+    .then(JSON.parse).catch(() => ({}));
   let status = { oaUrl: typeof preferences?.oaUrl === 'string' ? preferences.oaUrl : '', state: 'idle', message: '' };
   let form;
   let input;
@@ -217,6 +219,15 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         const selectionId = uploadSelectionId(request);
         const bytes = await readBody(request, MAX_CONTRACT_BYTES);
         const report = await readPurchaseContract(name, bytes);
+        const advanceConflict = report.notices.indexOf(ADVANCE_CONFLICT_NOTICE);
+        if (advanceConflict >= 0 && report.fields.采购合同账期 === '有账期' && report.fields.有账期) {
+          const fingerprint = createHash('sha256').update(bytes).digest('hex');
+          if (paymentConfirmations?.advanceByFileSha256?.[fingerprint] === ZERO_ADVANCE) {
+            report.fields.预付款比例 = ZERO_ADVANCE;
+            report.notices[advanceConflict] = `这份原件的预付款已人工确认，使用「${ZERO_ADVANCE}」。`;
+            logProgress(report.notices[advanceConflict], name);
+          }
+        }
         const directory = await mkdtemp(join(workDirectory, 'contract-'));
         const file = join(directory, name);
         await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });

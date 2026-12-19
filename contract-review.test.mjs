@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -508,8 +509,9 @@ test('rejects saving from a different origin or an existing form without clickin
   }
 });
 
-function purchaseContractFile({ filename, supplier, amount, terms, stockNumber, withMaterials = false }) {
+function purchaseContractFile({ filename, supplier, amount, terms, stockNumber, withMaterials = false, advance }) {
   const lines = ['采购合同', '甲方：测试签约主体', `乙方：${supplier}`, `合计：人民币${amount}元`, `付款方式：${terms}`];
+  if (advance !== undefined) lines.push(`预付款比例：${advance}`);
   if (stockNumber) lines.push(`备货OA号：${stockNumber}`);
   const paragraphs = lines
     .map(line => `<w:p><w:r><w:t>${line}</w:t></w:r></w:p>`).join('');
@@ -689,7 +691,7 @@ test('saves separate OA drafts through the local assistant before and after a ma
   assert.deepEqual(JSON.parse(await readFile(settings, 'utf8')), { oaUrl });
 });
 
-async function startMockDraftAssistant(t, { transform = html => html, log } = {}) {
+async function startMockDraftAssistant(t, { transform = html => html, log, paymentConfirmations } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'oa-draft-test-'));
   const settings = join(directory, 'settings.json');
   const context = await browser.newContext();
@@ -701,6 +703,9 @@ async function startMockDraftAssistant(t, { transform = html => html, log } = {}
     await assistant?.close();
     await rm(directory, { recursive: true, force: true });
   });
+  if (paymentConfirmations) {
+    await writeFile(join(directory, 'contract-payment-confirmations.json'), JSON.stringify(paymentConfirmations));
+  }
 
   await context.route('http://oa.test/**', route => {
     const url = new URL(route.request().url());
@@ -814,6 +819,51 @@ test('requires explicit input for ambiguous payment fields before opening an OA 
     assert.equal(app.formCount(), 0);
     await app.waitForState('idle');
   }
+});
+
+test('uses a confirmed prepayment only for identical contract bytes and pauses the next file', async t => {
+  const common = {
+    filename: '付款待核对.docx', supplier: '测试供应商', terms: '验收完成并收到发票后30个工作日内支付全部货款。',
+    stockNumber: stockOaNumber, withMaterials: true, advance: '30%',
+  };
+  const original = purchaseContractFile({ ...common, amount: '82.50' });
+  const revised = purchaseContractFile({ ...common, amount: '82.51' });
+  const { fields } = readPurchaseContract(original.name, original.buffer);
+  assert.equal(fields.预付款比例, '');
+  assert.equal(fields.采购合同账期, '有账期');
+  assert.equal(fields.有账期, '票到30天');
+  const fingerprint = createHash('sha256').update(original.buffer).digest('hex');
+  const confirmed = '预付款0%（货到付款）';
+  const app = await startMockDraftAssistant(t, {
+    transform: html => html.replace('"stamp":["测试合同章"]', '"stamp":["测试合同章","测试签约主体-合同章"]'),
+    paymentConfirmations: { advanceByFileSha256: { [fingerprint]: confirmed } },
+  });
+  const wizard = await app.openWizard();
+  await wizard.locator('#oa-url').fill(oaUrl);
+  const renamed = { ...original, name: '改名后的同一合同.docx' };
+  await wizard.locator('#contract-file').setInputFiles([renamed, revised]);
+  await wizard.getByText('文件已读取，请核对识别结果和带星号的字段。').waitFor();
+  assert.equal(await wizard.locator('#payment').inputValue(), '有账期');
+  assert.equal(await wizard.locator('#terms').inputValue(), '票到30天');
+  assert.equal(await wizard.locator('#advance').inputValue(), confirmed);
+
+  await wizard.locator('#run').click();
+  await wizard.locator('#workflow-status').filter({ hasText: /批次停在当前合同.*预付款比例/ }).waitFor({ timeout: 15000 });
+  assert.match(await wizard.locator('#queue-status').textContent(), /第 2 \/ 2 份.*付款待核对\.docx/);
+  assert.equal(await wizard.locator('#amount').inputValue(), '82.51');
+  assert.equal(await wizard.locator('#payment').inputValue(), '有账期');
+  assert.equal(await wizard.locator('#terms').inputValue(), '票到30天');
+  assert.equal(await wizard.locator('#advance').inputValue(), '');
+  assert.equal(app.formCount(), 1);
+
+  const saved = app.context.pages().find(page => page.url().includes('requestid=31001'));
+  assert.ok(saved);
+  assert.equal(await saved.locator('#attachments a').textContent(), renamed.name);
+  assert.equal(await saved.locator('#payment-mode').inputValue(), '有账期');
+  assert.equal(await saved.locator('#payment-term').inputValue(), '票到30天');
+  assert.equal(await saved.locator('#advance-option').inputValue(), confirmed);
+  assert.equal(await saved.evaluate(() => window.saveCount), 1);
+  await verifyNoSubmit(saved);
 });
 
 test('blocks retrying a missing acknowledgment in the current session but starts fresh after restart', async t => {
