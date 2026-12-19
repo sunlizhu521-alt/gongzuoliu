@@ -105,8 +105,8 @@ function readRows(bytes, onRow) {
 
 export async function lookupExpense({ payee, company, applicant }, root = join(homedir(), 'Desktop', '资金台账')) {
   if (![payee, company, applicant].every(v => typeof v === 'string' && v.trim())) return manual('无法核对申请人、业务所属公司或收款单位');
-  const flows = new Set(), profiles = new Set();
-  let headerSeen = false, incomplete = false;
+  const rows = [];
+  let headerSeen = false;
   try {
     const [file, second] = await latest(root);
     if (!file) return manual('未找到对公付款导出表');
@@ -117,25 +117,38 @@ export async function lookupExpense({ payee, company, applicant }, root = join(h
         headerSeen = true;
         return;
       }
-      if (row.B !== applicant.trim() || row.D !== company.trim() || row.O !== payee.trim() ||
+      if (row.B !== applicant.trim() || row.D !== company.trim() ||
           row.T !== '对公付款申请流程' || row.W !== '归档' || row.AP !== '货品采购付款') return;
       const profile = {
         department: row.CB, site: row.BX, brand: row.BY, shop: row.BZ,
-        productLine: row.CA, costDepartment: row.CN, subject: row.CC,
+        productLine: row.CA, costDepartment: row.CN,
       };
-      const fields = Object.values(profile);
-      if (!fields.some(Boolean)) return;
-      if (!row.A || fields.some(v => !v || v.length > 120 || /[\r\n]/.test(v))) {
-        incomplete = true;
-        return;
-      }
-      flows.add(row.A);
-      profiles.add(JSON.stringify(profile));
+      if (!row.CC && !Object.values(profile).some(Boolean)) return;
+      rows.push({ flow: row.A, supplier: row.O, profile, subject: row.CC });
     });
   } catch {
     return manual('无法读取或核验最新对公付款导出表');
   }
-  if (incomplete || profiles.size > 1) return manual('同类归档单的费用明细不完整或不一致', flows.size);
-  if (flows.size < 2) return manual('同类完整归档单不足两笔', flows.size);
-  return { values: JSON.parse(profiles.values().next().value), reason: '同类归档单费用归属一致', count: flows.size };
+  const own = rows.filter(row => row.supplier === payee.trim());
+  const source = own.length ? own : rows;
+  const count = new Set(source.map(row => row.flow)).size;
+  const valid = v => v && v.length <= 120 && !/[\r\n]/.test(v);
+  if (!source.length || source.some(row => !row.flow || !row.supplier || !Object.values(row.profile).every(valid))) {
+    return manual('缺少可核验的同类归档单或费用明细不完整', count);
+  }
+  if (!own.length && (count < 2 || new Set(source.map(row => row.supplier)).size < 2)) {
+    return manual('没有本供应商历史，其他供应商的归档样本不足', count);
+  }
+  if (new Set(source.map(row => JSON.stringify(row.profile))).size !== 1) {
+    return manual('同类归档单的部门、站点、品牌、店铺或产品线不一致', count);
+  }
+  const values = { ...source[0].profile };
+  // Never transfer another supplier's exceptional subject to a new payee.
+  const subjects = new Set(own.map(row => row.subject).filter(Boolean));
+  const [subject] = subjects;
+  if (subjects.size > 1 || (subject && !valid(subject))) {
+    return { values, count, reason: '该收款单位的历史费用科目有冲突或格式异常，请在 OA 核对并填写费用科目。' };
+  }
+  values.subject = subject || '材料采购';
+  return { values, count, reason: subject ? '沿用收款单位的归档费用科目' : '使用货品采购付款默认科目' };
 }

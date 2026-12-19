@@ -42,11 +42,13 @@ async function folder(t) {
   return root;
 }
 
-test('only different archived workflows with matching applicant, buyer and supplier count', async t => {
+test('同供应商归档明细优先，重复行只算一笔，忽略未归档及其他申请人、公司和类型', async t => {
   const root = await folder(t);
   const put = rows => writeFile(join(root, name), sample(rows));
   await put([first, first, { ...main, A: 'S-2' }]);
-  assert.equal((await lookupExpense(keys, root)).values, null);
+  const single = await lookupExpense(keys, root);
+  assert.deepEqual(single.values, expected);
+  assert.equal(single.count, 1);
   const others = [{ W: '审批中' }, { D: '样本公司分公司' }, { B: '示例乙' }, { O: '样本商户甲' },
     { T: '其他流程' }, { AP: '服务付款', BB: '货品采购付款' }];
   await put([first, { ...main, A: 'S-2' }, second, ...others.map(patch => ({ ...first, A: 'S-3', CC: '不同', ...patch }))]);
@@ -56,9 +58,38 @@ test('only different archived workflows with matching applicant, buyer and suppl
   assert.equal((await lookupExpense({ ...keys, applicant: '' }, root)).values, null);
 });
 
-test('conflicting or partially filled details, missing identifiers and shifted headers never return defaults', async t => {
+test('新供应商只参考同人同公司多家供应商的一致归档明细，不跨申请人和公司取值', async t => {
   const root = await folder(t);
-  for (const patch of [{ CB: '另一部门' }, { CC: '' }, { A: '' }]) {
+  const put = rows => writeFile(join(root, name), sample(rows));
+  const a = { ...first, O: '历史甲' }, b = { ...second, O: '历史乙' };
+  for (const patch of [{ B: '其他人' }, { D: '其他公司' }, { O: a.O }, { W: '未归档' },
+    { AP: '其他费用' }, { T: '其他流程' }, { A: a.A }, { O: '' }, { CA: '' }, { CN: '不同部门' }]) {
+    await put([a, { ...b, ...patch }]);
+    assert.equal((await lookupExpense(keys, root)).values, null);
+  }
+  await put([a, a, { ...b, CC: '预付账款_商品采购' }, { ...b, A: 'S-3', CB: '不采用', W: '未归档' }]);
+  const result = await lookupExpense(keys, root);
+  assert.deepEqual(result.values, { ...expected, subject: '材料采购' });
+  assert.equal(result.count, 2);
+  assert.equal((await lookupExpense({ ...keys, payee: b.O }, root)).values.subject, '预付账款_商品采购');
+  await put([{ ...first, CC: '' }, b]);
+  assert.equal((await lookupExpense(keys, root)).values.subject, '材料采购');
+});
+
+test('本供应商科目冲突或异常时只取一致的六项，不拿其他供应商的科目补齐', async t => {
+  const root = await folder(t);
+  const { subject, ...six } = expected;
+  for (const CC of ['另一科目', '材料采购', '科目'.repeat(65)]) {
+    await writeFile(join(root, name), sample([first, { ...second, CC }, { ...first, A: 'S-3', O: '其他供应商' }]));
+    const result = await lookupExpense(keys, root);
+    assert.deepEqual(result.values, six);
+    assert.match(result.reason, /费用科目/);
+  }
+});
+
+test('conflicting or partially filled departments, missing identifiers and shifted headers never return defaults', async t => {
+  const root = await folder(t);
+  for (const patch of [{ CB: '另一部门' }, { CN: '' }, { A: '' }]) {
     await writeFile(join(root, name), sample([first, second, { ...first, A: 'S-3', ...patch }]));
     assert.equal((await lookupExpense(keys, root)).values, null);
   }

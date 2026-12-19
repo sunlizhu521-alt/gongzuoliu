@@ -146,7 +146,7 @@ function expenseControls(manualNumber, oldBrand) {
 }
 
 function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], slowBank = false, quickOnly = false, priorAccount = '', priorRate = '', incorrectDetail = false,
-  bankMode = 'linked', shortName = false, codeOnly = false } = {}) {
+  bankMode = 'linked', shortName = false, codeOnly = false, priorCostDepartment = '', clearDepartment = false } = {}) {
   return `<!doctype html><meta charset="utf-8"><title>创建 - ${title}</title>
     <button type="button" role="tab">流程图</button><button type="button" role="tab" id="form">流程表单</button>
     <div class="wf-req-form-content" style="display:none">
@@ -254,8 +254,13 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
           if (dialog.querySelector('.dept')) dialog.querySelector('.dept').onclick = search;
           else input.onkeydown = e => { if (e.key === 'Enter') search(); };
         }
+        const costDepartment = document.querySelector('[data-fieldmark=field9811_0] span');
+        costDepartment.textContent = ${JSON.stringify(priorCostDepartment)};
         document.querySelector('[data-fieldmark=field8294_0] tbody tr:last-child span').addEventListener('click', () => {
-          document.querySelector('[data-fieldmark=field9811_0] span').textContent = '生产部';
+          costDepartment.textContent = '生产部';
+        });
+        if (${clearDepartment}) document.querySelector('[data-fieldmark=field8295_0] tbody tr:last-child span').addEventListener('click', () => {
+          document.querySelector('[data-fieldmark=field8294_0] span').textContent = '';
         });
       }
       const quick = document.querySelector('#search');
@@ -689,9 +694,15 @@ test('stops before upload when bank account conflicts', async t => {
 
 const payment = { oaUrl, fields, invoices: [file('A.pdf'), file('B.pdf')], invoiceDetails, attachments: [] };
 
-for (const preserve of [false, true]) {
-  test('existing ticket, advanced bank search and multiple AP numbers ' + (preserve ? 'preserve manual values' : 'stop at the editable OA form'), async t => {
-    const context = await scenario(t, { existing: true, priorAP: preserve ? '人工已填' : '', priorBrand: preserve ? '人工品牌' : '' });
+for (const [name, options] of [
+  ['七项完整回读', {}],
+  ['保留手工品牌和应付单号', { priorAP: '人工已填', priorBrand: '人工品牌' }],
+  ['已有其他费用承担部门时跳过整行', { priorCostDepartment: '人工部门' }],
+  ['选择费用科目导致部门被清空', { clearDepartment: true }],
+  ['缺少费用科目时只填另外六项', { missingSubject: true }],
+]) {
+  test('已有发票、银行高级搜索和多应付单号，费用归属' + name, async t => {
+    const context = await scenario(t, { existing: true, ...options });
     const bill = { ...invoiceDetails[0], seller: fields.payee };
     const payable = matchPayables([[{ number: 'AP00001', supplier: fields.payee, grossCents: 10000 }],
       [{ number: 'AP00003', supplier: fields.payee, grossCents: 4250 }]], [bill], fields.payee);
@@ -700,7 +711,9 @@ for (const preserve of [false, true]) {
       attachments: [file('合同.pdf'), file('票.pdf')], payable,
     }, undefined, async query => {
       assert.deepEqual(query, { payee: fields.payee, company: fields.company, applicant: '示例申请人' });
-      return { values: profile, count: 2 };
+      const values = { ...profile };
+      if (options.missingSubject) delete values.subject;
+      return { values, count: 2, reason: options.missingSubject ? '费用科目不一致，请手填费用科目。' : '' };
     });
     const form = context.pages().find(page => page.url().includes('static4form/'));
     assert.equal(await form.evaluate(() => window.bankQueries[0]), fields.bankCode);
@@ -711,14 +724,25 @@ for (const preserve of [false, true]) {
     assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 2 });
     assert.ok(await form.locator('#field6747').isEditable());
     assert.ok(result.filled.includes('付款金额已核对'));
-    assert.equal(await form.locator('[data-fieldmark="field8727_0"] input').inputValue(), preserve ? '人工已填' : 'AP00001/AP00003');
+    assert.equal(await form.locator('[data-fieldmark="field8727_0"] input').inputValue(), options.priorAP || 'AP00001/AP00003');
     const selected = id => form.locator('[data-fieldmark="field' + id + '_0"] .ant-select-selection__choice__content').innerText();
-    assert.equal(await selected('8291'), preserve ? '人工品牌' : '其他品牌', result.manual.join(' '));
-    if (!preserve) {
-      assert.deepEqual(await Promise.all(['8294','8290','8291','8292','8293','9811','8295'].map(selected)), Object.values(profile));
-      assert.ok(result.filled.includes('应付单号'));
+    const actual = await Promise.all(['8294','8290','8291','8292','8293','9811','8295'].map(selected));
+    const prior = options.priorBrand || options.priorCostDepartment;
+    const expected = prior ? ['', '', options.priorBrand || '', '', '', options.priorCostDepartment || '', ''] : Object.values(profile);
+    if (options.clearDepartment) expected[0] = '';
+    if (options.missingSubject) expected[6] = '';
+    assert.deepEqual(actual, expected, result.manual.join(' '));
+    assert.equal(result.filled.includes('应付单号'), !options.priorAP);
+    if (options.priorAP) assert.match(result.manual.join(' '), /保留原值/);
+    if (prior || options.clearDepartment) {
+      assert.ok(!result.filled.some(item => item.includes('费用归属')));
+      assert.match(result.manual.join(' '), /费用归属|部门|品牌/);
+    } else if (options.missingSubject) {
+      assert.match(result.manual.join(' '), /费用科目/);
+    } else {
+      assert.ok(result.filled.some(item => item.includes('费用归属')));
       assert.equal(result.manual.length, 1);
-    } else assert.ok(result.manual.some(text => text.includes('保留原值')));
+    }
     assert.match(result.message, /未保存、未提交/);
   });
 }

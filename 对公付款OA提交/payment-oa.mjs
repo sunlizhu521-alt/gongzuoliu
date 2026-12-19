@@ -236,10 +236,10 @@ async function detailOption(dialog, value) {
   return option;
 }
 
-const bankSelection = '.ant-select-selection__choice__content, .ant-select-selection-item, .ant-select-selection-selected-value';
+const lookupSelection = '.ant-select-selection__choice__content, .ant-select-selection-item, .ant-select-selection-selected-value';
 
-async function bankNames(scope) {
-  return visible(scope.locator(bankSelection)).evaluateAll(nodes => nodes
+async function selectedNames(scope) {
+  return visible(scope.locator(lookupSelection)).evaluateAll(nodes => nodes
     .filter(node => !nodes.some(child => child !== node && node.contains(child))).map(node => {
       const text = node.innerText.trim();
       const title = node.closest('[title]')?.title?.trim();
@@ -259,9 +259,7 @@ function bankMismatch(names, codes) {
 async function chooseLookup(page, field, dialogName, value, bankCode = '') {
   const scope = page.locator(`[data-fieldmark="${field}"]`);
   const bank = field === 'field10980';
-  const selection = () => visible(scope.locator('.ant-select-selection__choice__content'))
-    .allTextContents().then(values => values.map(text => text.trim()).filter(Boolean));
-  const current = bank ? await bankNames(scope) : await selection();
+  const current = await selectedNames(scope);
   if (current.length) {
     const same = bank ? compactBank(current[0]) === compactBank(value) : current[0] === value;
     if (bank && bankCode && current.length === 1) {
@@ -308,7 +306,7 @@ async function chooseLookup(page, field, dialogName, value, bankCode = '') {
     }
   }
   if (bank) return; // Bank selection and its linked code can arrive after the dialog closes.
-  const chosen = await selection();
+  const chosen = await selectedNames(scope);
   if (chosen.length !== 1 || chosen[0] !== value) throw new Error('请核对 OA 已选项目');
 }
 
@@ -342,7 +340,7 @@ async function checkBank(page, origin, fields, { fill = false } = {}) {
     if ((await page.locator('input#field6744').inputValue({ timeout: CONTROL_TIMEOUT })).trim() !== payee) {
       throw new Error('OA 收款单位已变更，请核对。');
     }
-    const names = await bankNames(bank);
+    const names = await selectedNames(bank);
     const { input, codes } = await bankLine(page);
     const name = compactBank(names[0] || '');
     const sameName = name && name === compactBank(bankName);
@@ -622,7 +620,41 @@ async function invoiceRows(page, expected) {
   return rows;
 }
 
-async function fillDetails(page, origin, fields, expected, payable, filled, manual, findExpense) {
+async function fillExpenseRow(page, origin, expected, { id, number }, values) {
+  const targets = EXPENSE_FIELDS.filter(([, key]) => values[key]);
+  const mark = code => 'field' + code + '_' + id;
+  const verifyRow = async () => {
+    await assertNewForm(page, origin);
+    if (!(await invoiceRows(page, expected)).some(row => row.number === number && row.id === id)) {
+      throw new Error('发票对应行变化，已暂停填写费用。');
+    }
+  };
+  // Selecting the business department can also replace the cost department.
+  // Check the whole row before the first selection, then verify after OA linkage.
+  const difference = async allowBlank => {
+    for (const [code, key, label] of targets) {
+      const names = await selectedNames(page.locator(`[data-fieldmark="${mark(code)}"]`));
+      if (!names.length && allowBlank) continue;
+      if (names.length !== 1 || names[0] !== values[key]) return label;
+    }
+  };
+  const conflict = await difference(true);
+  if (conflict) return conflict + '已有其他内容，已保留原值，请复核该行费用归属';
+  for (const [code, key, label, dialog] of targets) {
+    await verifyRow();
+    try {
+      await chooseLookup(page, mark(code), dialog, values[key]);
+    } catch {
+      return label + '未核实，请复核该行费用归属';
+    }
+  }
+  await page.waitForTimeout(300);
+  await verifyRow();
+  const missing = await difference(false);
+  if (missing) return missing + '联动后回读不符，请复核该行费用归属';
+}
+
+async function fillDetails(page, origin, fields, expected, payable, filled, manual, findExpense, progress) {
   await assertNewForm(page, origin);
   const rows = await invoiceRows(page, expected);
   const payeeIsCurrent = async () => fields.payee && filled.includes('收款单位') &&
@@ -637,25 +669,21 @@ async function fillDetails(page, origin, fields, expected, payable, filled, manu
     }
   } else manual.push(payable?.number ? '应付单号无法确认对应行，请在 OA 核对' : payable?.reason || '在发票明细填写应付单号');
 
-  if (fields.company && filled.includes('业务所属公司') && await payeeIsCurrent() &&
+  const companies = await selectedNames(page.locator('[data-fieldmark="field6720"]'));
+  if (fields.company && filled.includes('业务所属公司') && companies.length === 1 && companies[0] === fields.company && await payeeIsCurrent() &&
       await visible(page.locator('[data-fieldmark^="field8294_"]')).count()) {
     const history = await findExpense({ applicant: await applicantName(page), company: fields.company, payee: fields.payee });
-    if (!history.values) manual.push(history.reason);
-    else {
-      for (const { id, number } of rows) {
-        for (const [code, key, label, dialog] of EXPENSE_FIELDS) {
-          await assertNewForm(page, origin);
-          if (!(await invoiceRows(page, expected)).some(row => row.number === number && row.id === id)) {
-            throw new Error('发票对应行变化，已暂停填写费用。');
-          }
-          try {
-            await chooseLookup(page, 'field' + code + '_' + id, dialog, history.values[key]);
-          } catch {
-            manual.push('发票尾号' + number.slice(-5) + '的' + label + '未核实，请复核该行费用归属');
-            break;
-          }
-          if (key === 'subject') filled.push('发票尾号' + number.slice(-5) + '的费用归属（参考' + history.count + '笔归档）');
-        }
+    if (!history.values?.subject) manual.push(history.reason);
+    if (history.values) {
+      const count = history.values.subject ? 7 : 6;
+      progress('正在逐行填写并核对费用归属，每行 ' + count + ' 项。');
+      for (const row of rows) {
+        const prefix = '发票尾号' + row.number.slice(-5) + '的';
+        const issue = await fillExpenseRow(page, origin, expected, row, history.values);
+        if (issue) manual.push(prefix + issue);
+        else filled.push(prefix + (history.values.subject
+          ? '费用归属（' + history.values.subject + '）' : '部门、站点、品牌、店铺和产品线（6 项）'));
+        progress(issue ? '该行费用归属未全部核验，请查看助手提示。' : '该行费用归属已回读核对 ' + count + ' 项。');
       }
     }
   } else manual.push('请在 OA 核对费用归属');
@@ -780,7 +808,7 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
     for (const [number, amount] of expected) invoiceReceipts.push(`尾号 ${number.slice(-5)}，${formatCents(amount)} 元`);
     filled.push('发票扫描与勾选');
     progress('正在核对应付单号、费用归属和分摊金额。');
-    await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense);
+    await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense, progress);
   }
   await assertNewForm(page, url.origin);
   const selectedBankName = filled.includes('收款银行名称') ? await checkBank(page, url.origin, fields) : '';
