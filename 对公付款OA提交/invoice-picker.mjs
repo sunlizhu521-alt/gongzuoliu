@@ -4,6 +4,17 @@ const timeout = 5000;
 const confirm = scope => scope.getByRole('button', { name: /^\s*确\s*定\s*$/ }).filter({ visible: true });
 const numbers = text => [...new Set(text.normalize('NFKC').match(/(?<!\d)\d{20}(?!\d)/g) || [])];
 
+export function validateExistingInvoices(invoices, invoiceDetails) {
+  if (!invoices?.length || invoices.length !== invoiceDetails?.length ||
+      invoiceDetails.some(item => typeof item?.number !== 'string' || !/^\d{20}$/.test(item.number) ||
+        !Number.isSafeInteger(item.grossCents))) {
+    throw new Error('本次只引用已有发票，请先核对每张发票的完整 20 位票号和价税合计。');
+  }
+  if (new Set(invoiceDetails.map(item => item.number)).size !== invoices.length) {
+    throw new Error('发票号码重复，请核对本单资料。');
+  }
+}
+
 function money(value) {
   const text = value.normalize('NFKC').replace(/\s/g, '');
   const match = /^¥?(-?)(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d{1,2}))?元?$/.exec(text);
@@ -76,16 +87,24 @@ function recognitionFailed(text) {
 
 async function recognition({ frame, invoices, invoiceDetails, checkPicker, progress }) {
   let readyText = '';
+  // The result may be a plain overlay above an interactive picker. Bind its
+  // button to the smallest visible container with the actual result counters.
+  const resultBoxes = frame.locator('div,section,dialog,article,form,[role=dialog],.ant-modal-content,.el-dialog')
+    .filter({ visible: true, has: confirm(frame) })
+    .filter({ hasText: /成功\s*(?:录入|识别|导入)|(?:识别|录入|导入)\s*(?:已|全部)?\s*(?:成功|完成|结束)|查验成功|识别失败/ });
+  const results = resultBoxes.filter({ hasNot: resultBoxes });
   const result = await waitUntil(async () => {
     await checkPicker();
-    const dialogs = frame.locator('[role=dialog], .ant-modal-content, .el-dialog').filter({ visible: true });
-    const scope = await dialogs.count() ? dialogs.last() : frame.locator('body');
+    const count = await results.count();
+    if (count > 1) throw new Error('票夹同时显示多个识别结果，请人工核对。');
+    const scope = count ? results : frame.locator('body');
     const text = await scope.innerText({ timeout });
     const errors = frame.locator('.ant-message-error, .ant-notification-notice-error, [role=alert]').filter({ visible: true });
     if (recognitionFailed(text) || (await errors.allInnerTexts()).some(recognitionFailed)) {
       throw new Error('票夹报告识别失败、重复或异常，请核对本次发票。');
     }
     const message = compact(text);
+    if (!count && /已选(?:择)?\d+[条张]/.test(message)) return;
     if (!/(?:识别|录入|查验|导入)(?:全部|已)?(?:完成|成功|结束)|成功(?:识别|录入|导入)|识别结果.*成功/.test(message) ||
         /识别中|正在识别|待识别|正在查验|查验中|已选\d+条/.test(message)) return;
     // The counters initially show zero. Verification is a second stage for the same tickets.
@@ -94,6 +113,7 @@ async function recognition({ frame, invoices, invoiceDetails, checkPicker, progr
     const counts = [entered, verified].filter(Boolean).map(match => Number(match[1]));
     if (counts.some(n => n > invoices.length)) throw new Error('票夹识别成功数量超过上传数量，请人工核对。');
     if (counts.some(n => n < invoices.length) || (message.includes('查验成功') && !verified)) return;
+    if (message.includes('发票号码:') && !(entered && verified)) return;
     const cards = [];
     if (message.includes('发票号码:') || /成功录入\d+张发票/.test(message) && verified) {
       for (const part of message.split('发票号码:').slice(1)) {
@@ -138,12 +158,13 @@ async function recognition({ frame, invoices, invoiceDetails, checkPicker, progr
     throw new Error('未取得本次全部发票的完整票号和金额，请在票夹人工核对。');
   }
   await checkPicker();
-  if (await result.scope.innerText({ timeout }) !== result.text) throw new Error('票夹识别结果已变化，请核对。');
+  if (await result.button.count() !== 1 || await result.scope.innerText({ timeout }) !== result.text ||
+      !await result.button.isEnabled({ timeout })) throw new Error('票夹识别结果已变化，请核对。');
   progress('发票识别结果已核对，正在点击识别窗口的「确定」。');
   await result.button.click({ timeout });
   await waitUntil(async () => {
     await checkPicker();
-    if (await loading(frame).count() || await frame.getByRole('dialog').filter({ visible: true }).count()) return;
+    if (await loading(frame).count() || await results.count() || await frame.getByRole('dialog').filter({ visible: true }).count()) return;
     const state = await summary(frame);
     return state.count !== null && (state.empty || (await tickets(frame, true)).length > 0);
   }, '已确认识别，票夹列表尚未就绪，请核对，勿重复上传。', 15000);
@@ -203,7 +224,7 @@ async function revealNumber(frame, row, checkPicker) {
 }
 
 const searchBox = frame => frame.getByPlaceholder('请输入搜索内容', { exact: true }).filter({ visible: true });
-const loading = frame => frame.locator('.el-loading-mask, [aria-busy=true]').filter({ visible: true });
+const loading = frame => frame.locator('.el-loading-mask, .ant-spin-spinning, [aria-busy=true]').filter({ visible: true });
 const compact = value => (value || '').normalize('NFKC').replace(/\s/g, '');
 function checkTicket(row, item, payee, requireIdentity = false) {
   if (row.grossCents !== item.grossCents || !Number.isSafeInteger(item.grossCents)) throw new Error('票夹发票金额不符或无法核验。');
@@ -233,8 +254,51 @@ async function summary(frame) {
     empty: /暂无数据|没有数据|未查询到(?:相关)?(?:发票|数据)|共0[条张]/.test(text) };
 }
 
+async function waitForPicker({ frame, checkPicker }, unavailable = false) {
+  await waitUntil(async () => {
+    await checkPicker();
+    const search = searchBox(frame);
+    if (await loading(frame).count() || await search.count() !== 1 || !await search.isEnabled({ timeout })) return;
+    const state = await summary(frame);
+    if (!unavailable && state.count === null) return;
+    return state.empty || (await tickets(frame, !unavailable)).length;
+  }, '票夹列表或搜索框未就绪，已停止录入，请核对。', 15000);
+}
+
+// Only switch between verified picker tabs. Status text in an invoice row is never a tab.
+async function useTab(context, unavailable) {
+  const { frame, checkPicker } = context;
+  await checkPicker();
+  // Ant may put a role=tab inside its wrapper. Count each logical tab once.
+  const semantic = frame.getByRole('tab', { name: /^(?:不)?可报销/ });
+  const tabs = await semantic.count() ? semantic :
+    frame.locator('.el-tabs__item, .ant-tabs-tab, button:not(table *, [role=row] *)').filter({ visible: true });
+  const yes = tabs.filter({ hasText: /^\s*可报销\s*(?:[（(]\d+[）)])?\s*$/ });
+  const no = tabs.filter({ hasText: /^\s*不可报销\s*(?:[（(]\d+[）)])?\s*$/ });
+  const [yesCount, noCount] = await Promise.all([yes.count(), no.count()]);
+  if (!yesCount && !noCount) {
+    const unrecognised = await frame.getByText(/^不可报销\s*(?:[（(]\d+[）)])?$/).filter({ visible: true })
+      .evaluateAll(nodes => nodes.some(el => !el.closest('table,[role=row],.el-table')));
+    if (!unrecognised) return false;
+  }
+  if (yesCount !== 1 || noCount !== 1) {
+    throw new Error('无法确认可报销与不可报销标签，请核对票夹，已停止录入。');
+  }
+  const target = unavailable ? no : yes;
+  const active = tab => tab.evaluate(el => el.getAttribute('aria-selected') === 'true' ||
+    el.matches('.is-active,.ant-tabs-tab-active,.active') || !!el.closest('.ant-tabs-tab-active'));
+  if (!await active(target)) {
+    if (!await active(unavailable ? yes : no)) throw new Error('无法确认当前票夹标签，已停止录入。');
+    await target.click({ timeout });
+    await waitUntil(() => active(target), '未能切换票夹标签，已停止录入。');
+    await waitForPicker(context, unavailable);
+  }
+  return true;
+}
+
 // Search before importing. A missing/late result is never proof of absence.
-async function lookup({ frame, checkPicker, payee, invoices }, item, afterImport = false, verifiedCard = false) {
+async function lookup({ frame, checkPicker, payee, invoices }, item,
+    { afterImport = false, verifiedCard = false, unavailable = false } = {}) {
   await checkPicker();
   const search = searchBox(frame);
   const busy = loading(frame);
@@ -256,19 +320,20 @@ async function lookup({ frame, checkPicker, payee, invoices }, item, afterImport
   const before = await waitUntil(async () => {
     if (await busy.count()) return;
     const state = await summary(frame);
-    const rows = await tickets(frame, true);
-    if (state.count == null || !rows.length && !state.empty) return;
-    if (checkSelection(rows, state) === undefined) return;
+    const rows = await tickets(frame, !unavailable);
+    if (!rows.length && !state.empty) return;
+    if (!unavailable && (state.count == null || checkSelection(rows, state) === undefined)) return;
     return rows;
   }, '票夹列表尚未加载或无法核验，请人工核对。', 15000);
-  const auto = before.find(r => r.checked);
+  const auto = !unavailable && before.find(r => r.checked);
   // If the only row omits its number, require a real empty -> single result
   // transition. A no-op search must never authorize selection by amount.
-  let probed = false;
+  let probed = false, loadingSeen = false, emptySince = 0;
   const query = async value => {
     await checkPicker();
     await search.fill(value, { timeout });
     await search.press('Enter', { timeout });
+    if (!afterImport && !probed && value === number) loadingSeen = await busy.count() > 0;
   };
   const probe = async () => {
     await query('票夹空结果核验');
@@ -283,24 +348,36 @@ async function lookup({ frame, checkPicker, payee, invoices }, item, afterImport
     await query(number);
   };
   await query(number);
-  let emptySince = 0;
   return waitUntil(async () => {
     await checkPicker();
-    if (await busy.count()) { emptySince = 0; return; }
+    if (await busy.count()) { loadingSeen = true; emptySince = 0; return; }
     if (await search.inputValue({ timeout }) !== number) throw new Error('票夹搜索条件发生变化。');
-    const rows = await tickets(frame, true);
+    const rows = await tickets(frame, !unavailable);
     const state = await summary(frame);
-    const selected = checkSelection(rows, state);
+    if (unavailable && rows.some(row => row.number === number)) {
+      throw new Error('对应发票已在「不可报销」中，已停止录入和引用。');
+    }
+    const selected = unavailable ? null : checkSelection(rows, state);
     if (selected === undefined) return;
     if (auto && selected && selected.content !== auto.content) throw new Error('票夹自动勾选的发票发生变化，请人工核对。');
     if (!rows.length && state.empty && !await tableRows(frame).count()) {
       if (afterImport || probed) return;
       if (before.some(row => row.number === number)) throw new Error('票夹搜索前后结果冲突，请人工核对。');
       emptySince ||= Date.now();
-      if (Date.now() - emptySince >= 600) return { absent: true, hadRows: before.length > 0 };
+      // An empty placeholder can precede a slow response. Do not authorize
+      // importing unless this specific query finished a loading cycle.
+      if (loadingSeen && Date.now() - emptySince >= 600) {
+        return { absent: true, hadRows: before.length > 0 };
+      }
       return;
     }
     emptySince = 0;
+    if (unavailable) {
+      if (rows.length === 1 && !rows[0].number) {
+        throw new Error('「不可报销」中有候选发票，无法排除已使用，请人工核对。');
+      }
+      return;
+    }
     if (rows.filter(r => r.number === number).length > 1) throw new Error('票夹中存在重复票号，已停止自动勾选。');
     if (rows.length !== 1) return;
     const [row] = rows;
@@ -420,6 +497,22 @@ async function selectTickets({ frame, checkPicker, invoiceDetails, payee, progre
   await button.click({ timeout });
 }
 
+// Both the initial verification and later expense edits must use the same identity.
+export function resolveInvoiceLabel(text, title) {
+  const visible = compact(text);
+  const hint = compact(title);
+  if (!visible && !hint) return '';
+  const full = /^\d{20}$/;
+  if (full.test(visible) && (!hint || visible === hint)) return visible;
+  if (full.test(hint)) {
+    if (!visible) return hint;
+    const parts = /^(\d*)\.{3}(\d*)$/.exec(visible);
+    if (parts && parts[1].length + parts[2].length < hint.length &&
+        hint.startsWith(parts[1]) && hint.endsWith(parts[2])) return hint;
+  }
+  throw new Error('OA 发票号码显示不完整或与提示不一致，请核对当前表单。');
+}
+
 async function verifyDetails({ page, checkForm }, expected) {
   await waitUntil(async () => {
     await checkForm();
@@ -430,16 +523,16 @@ async function verifyDetails({ page, checkForm }, expected) {
         const amount = document.querySelector('[data-fieldmark="field10109_' + suffix + '"]');
         const number = cell.querySelector('.ant-select-selection__choice__content') || cell;
         return {
-          label: number.innerText + ' ' + (number.title || ''),
+          label: number.innerText, title: number.title,
           gross: amount?.innerText.trim() || amount?.querySelector('input')?.value || '',
         };
       }));
     const confirmed = new Set();
     for (const detail of details) {
-      const ids = numbers(detail.label);
-      if (!ids.length && !detail.gross) continue;
-      if (ids.length !== 1 || !expected.has(ids[0]) || confirmed.has(ids[0]) || money(detail.gross) !== expected.get(ids[0])) return;
-      confirmed.add(ids[0]);
+      const number = resolveInvoiceLabel(detail.label, detail.title);
+      if (!number && !detail.gross) continue;
+      if (!expected.has(number) || confirmed.has(number) || money(detail.gross) !== expected.get(number)) return;
+      confirmed.add(number);
     }
     return confirmed.size === expected.size;
   }, '票夹已确认，但 OA 明细的发票号码或金额未通过核验，请人工核对，勿重复上传。', 12000);
@@ -449,20 +542,17 @@ export async function completeInvoiceScan(context) {
   const { frame, invoices, invoiceDetails, payee } = context;
   const expected = new Map(), searched = new Map();
   const missing = [], details = [];
-  await context.checkPicker();
-  const searchable = await searchBox(frame).count();
-  if (searchable > 1) throw new Error('票夹搜索入口不唯一。');
-  if (!searchable && (await tableRows(frame).count() || (await summary(frame)).count != null)) {
-    throw new Error('票夹没有可核验的搜索框，请人工核对，勿重复上传。');
-  }
+  if (context.existingInvoicesOnly) validateExistingInvoices(invoices, invoiceDetails);
   const known = invoiceDetails.map(item => item?.number).filter(Boolean);
   if (new Set(known).size !== known.length || known.some(number => !/^\d{20}$/.test(number))) {
     throw new Error('发票号码重复或格式无法核验。');
   }
+  await waitForPicker(context);
+  await useTab(context, false);
   for (const [index, file] of invoices.entries()) {
     const item = invoiceDetails[index];
     if (item?.seller && payee && compact(item.seller) !== compact(payee)) throw new Error('发票销方与收款单位不一致。');
-    if (searchable && item?.number) {
+    if (item?.number) {
       context.progress(`正在票夹查找本单发票 ${index + 1}/${invoices.length}。`);
       const result = await lookup(context, item);
       if (!result.absent) {
@@ -470,27 +560,38 @@ export async function completeInvoiceScan(context) {
         expected.set(item.number, item.grossCents);
         continue;
       }
+      if (context.existingInvoicesOnly) throw new Error('本次只引用已有发票，未查到对应可报销发票。未重新录入，请核对。');
+      if (await useTab(context, true)) {
+        context.progress('正在核对「不可报销」中的完整票号。');
+        await lookup(context, item, { unavailable: true });
+        if (!await useTab(context, false)) throw new Error('未能返回可报销列表，已停止录入。');
+      }
       // Return to the unfiltered picker. An old empty state must not be
       // mistaken for the result of the next search, or hide newly added rows.
       await context.checkPicker();
       await searchBox(frame).fill('', { timeout });
       await searchBox(frame).press('Enter', { timeout });
-      if (result.hadRows) await waitUntil(async () => !await loading(frame).count() && (await tickets(frame, true)).length,
-        '未能恢复票夹列表，已停止录入。');
+      await waitForPicker(context);
+      if (result.hadRows && !(await tickets(frame, true)).length) throw new Error('未能恢复票夹列表，已停止录入。');
     }
     missing.push(file);
     details.push(item);
   }
   if (missing.length) {
     await context.checkPicker();
+    const state = await summary(frame);
+    if (state.count !== 0 || state.total || (await tickets(frame, true)).some(row => row.checked ||
+        details.some(item => item?.number && item.number === row.number))) {
+      throw new Error('票夹已有勾选或重新发现对应票号，已停止录入，请人工核对。');
+    }
     await context.upload(missing);
     context.progress('正在等待票夹识别和查验结果。');
     const { expected: added, verifiedCard } = await recognition({ ...context, invoices: missing, invoiceDetails: details });
     for (const [number, amount] of added) {
       if (expected.has(number)) throw new Error('新识别发票与已有发票号码重复。');
       const item = details.find(d => d?.number === number);
-      if (searchable && item && !(await tickets(frame, true)).some(r => r.number === number)) {
-        const result = await lookup(context, { ...item, grossCents: amount }, true, verifiedCard);
+      if (item && !(await tickets(frame, true)).some(r => r.number === number)) {
+        const result = await lookup(context, { ...item, grossCents: amount }, { afterImport: true, verifiedCard });
         if (result.searched) searched.set(number, result.searched);
       }
       expected.set(number, amount);

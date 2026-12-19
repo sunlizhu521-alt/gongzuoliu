@@ -51,7 +51,7 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
     <button id="entry">发票录入</button>
     <div id="import" hidden><input type="file" multiple><button id="start">开始识别</button></div>
     <div id="result" role="dialog" hidden>${resultText}${table(imported, false)}<button>确定</button></div>
-    <div id="list" hidden>
+    <div id="list">
       <input type="text" placeholder="请输入搜索内容">
       ${table(tickets, true)}
       <div id="no-results" hidden>暂无数据</div>
@@ -66,7 +66,7 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
       const list = document.querySelector('#list');
       const entry = document.querySelector('#import');
       window.entryClicks = 0;
-      document.querySelector('#entry').onclick = () => { window.entryClicks++; entry.hidden = false; };
+      document.querySelector('#entry').onclick = () => { window.entryClicks++; list.hidden = true; entry.hidden = false; };
       document.querySelector('#start').onclick = () => {
         window.scans.push([...document.querySelector('input').files].map(file => file.name));
         setTimeout(() => { entry.hidden = true; result.hidden = false; }, 100);
@@ -93,7 +93,8 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
           };
         }
       });
-      const checked = () => rows.filter(row => row.querySelector('input').checked);
+      let available = ${existing};
+      const checked = () => rows.filter(row => available && row.querySelector('input').checked);
       function recount() {
         const selected = checked();
         document.querySelector('#selected').textContent = '已选' + selected.length + '条';
@@ -102,19 +103,27 @@ function scanner({ existing = false, resultText = '识别完成，成功2张，�
       }
       const search = list.querySelector('[type=text]');
       function filter() {
-        rows.forEach(row => { row.hidden = !identities.get(row).includes(search.value); });
+        rows.forEach(row => { row.hidden = !available || !identities.get(row).includes(search.value); });
         document.querySelector('#no-results').hidden = rows.some(row => !row.hidden);
       }
-      search.onkeydown = event => { if (event.key === 'Enter') filter(); };
+      search.onkeydown = event => {
+        if (event.key !== 'Enter') return;
+        list.setAttribute('aria-busy', 'true');
+        setTimeout(() => { filter(); list.removeAttribute('aria-busy'); }, 350);
+      };
       result.querySelector('button').onclick = () => {
         window.steps.push('recognition');
         result.hidden = true;
+        available = true;
+        search.value = '';
+        filter();
         list.hidden = false;
         if (${filterOnly}) rows.slice(1).forEach(row => { row.hidden = true; });
         recount();
       };
       list.onchange = recount;
-      if (${existing}) { list.hidden = false; recount(); }
+      filter();
+      recount();
       document.querySelector('#confirm').onclick = () => {
         window.steps.push('picker');
         window.parent.postMessage(checked().map(tr => [identities.get(tr), tr.cells[2].textContent.slice(1)]), '${new URL(oaUrl).origin}');
@@ -149,7 +158,8 @@ function expenseControls(manualNumber, oldBrand) {
 }
 
 function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], slowBank = false, quickOnly = false, priorAccount = '', priorRate = '', incorrectDetail = false,
-  bankMode = 'linked', shortName = false, codeOnly = false, priorCostDepartment = '', clearDepartment = false } = {}) {
+  bankMode = 'linked', shortName = false, codeOnly = false, priorCostDepartment = '', clearDepartment = false,
+  linkedAP, onRefill = '', invoiceLabel } = {}) {
   return `<!doctype html><meta charset="utf-8"><title>创建 - ${title}</title>
     <button type="button" role="tab">流程图</button><button type="button" role="tab" id="form">流程表单</button>
     <div class="wf-req-form-content" style="display:none">
@@ -265,6 +275,16 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
         if (${clearDepartment}) document.querySelector('[data-fieldmark=field8295_0] tbody tr:last-child span').addEventListener('click', () => {
           document.querySelector('[data-fieldmark=field8294_0] span').textContent = '';
         });
+        const ap = document.querySelector('[data-fieldmark=field8727_0] input');
+        window.apWrites = 0;
+        ap.oninput = () => {
+          if (++window.apWrites !== 2) return;
+          if (${onRefill === 'clearAP'}) setTimeout(() => { ap.value = ''; }, 100);
+          if (${onRefill === 'clearBrand'}) document.querySelector('[data-fieldmark=field8291_0] span').textContent = '';
+        };
+        if (${linkedAP !== undefined}) document.querySelector('[data-fieldmark=field8295_0] tbody tr:last-child span').addEventListener('click', () => {
+          setTimeout(() => { ap.value = ${JSON.stringify(linkedAP)}; }, 100);
+        });
       }
       const quick = document.querySelector('#search');
       const advanced = document.querySelector('#code');
@@ -293,6 +313,13 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
           row.innerHTML = '<div data-fieldmark="field10270_' + i + '"><span class="ant-select-selection__choice__content">' + number +
             '</span><input type="hidden" value="internal-id"></div><div data-fieldmark="field10109_' + i +
             '"><input type="hidden" value="' + (${incorrectDetail} ? '9.50' : amount) + '"></div>';
+          const label = ${JSON.stringify(invoiceLabel)};
+          if (label) {
+            const span = row.querySelector('span');
+            span.parentElement.style.minHeight = '1em';
+            span.title = label.title;
+            span.textContent = label.text;
+          }
           document.body.append(row);
         });
       };
@@ -697,6 +724,17 @@ test('stops before upload when bank account conflicts', async t => {
 
 const payment = { oaUrl, fields, invoices: [file('A.pdf'), file('B.pdf')], invoiceDetails, attachments: [] };
 
+test('只引用缺完整票号或明确金额时，不打开 OA 或上传附件', async t => {
+  const context = await scenario(t);
+  const invoice = file('票.xml', 'application/xml');
+  for (const detail of [null, { number: '123', grossCents: 14250 }, { ...invoiceDetails[0], grossCents: null }]) {
+    await assert.rejects(preparePayment(context, {
+      ...payment, existingInvoicesOnly: true, invoices: [invoice], invoiceDetails: [detail], attachments: [file('合同.pdf'), invoice],
+    }), /只引用/);
+    assert.equal(context.pages().length, 0);
+  }
+});
+
 for (const found of [false, true]) {
   test('只引用已有发票，' + (found ? '核对票号并回读七项费用归属' : '只有同额异号票时停止'), async t => {
     const bill = { ...invoiceDetails[0], seller: fields.payee };
@@ -725,6 +763,9 @@ for (const found of [false, true]) {
 
 for (const [name, options] of [
   ['七项完整回读', {}],
+  ['省略号前后均与完整标题一致', { invoiceLabel: { text: '1111111111…1111', title: invoiceDetails[0].number } }],
+  ['仅标题显示完整发票号码', { invoiceLabel: { text: '', title: invoiceDetails[0].number } }],
+  ['科目清空应付单号时恢复本次填写值', { linkedAP: '' }],
   ['保留手工品牌和应付单号', { priorAP: '人工已填', priorBrand: '人工品牌' }],
   ['已有其他费用承担部门时跳过整行', { priorCostDepartment: '人工部门' }],
   ['选择费用科目导致部门被清空', { clearDepartment: true }],
@@ -754,6 +795,7 @@ for (const [name, options] of [
     assert.ok(await form.locator('#field6747').isEditable());
     assert.ok(result.filled.includes('付款金额已核对'));
     assert.equal(await form.locator('[data-fieldmark="field8727_0"] input').inputValue(), options.priorAP || 'AP00001/AP00003');
+    if (options.linkedAP === '') assert.equal(await form.evaluate(() => window.apWrites), 2);
     const selected = id => form.locator('[data-fieldmark="field' + id + '_0"] .ant-select-selection__choice__content').innerText();
     const actual = await Promise.all(['8294','8290','8291','8292','8293','9811','8295'].map(selected));
     const prior = options.priorBrand || options.priorCostDepartment;
@@ -773,6 +815,43 @@ for (const [name, options] of [
       assert.equal(result.manual.length, 1);
     }
     assert.match(result.message, /未保存、未提交/);
+  });
+}
+
+for (const text of ['333333…', unrelated.number]) {
+  test('票号文字与标题冲突时不写入应付单号或费用归属 ' + text, async t => {
+    const bill = invoiceDetails[0];
+    const context = await scenario(t, { existing: true, invoiceLabel: { text, title: bill.number } });
+    await assert.rejects(preparePayment(context, {
+      ...payment, existingInvoicesOnly: true, invoices: [file('票.pdf')], invoiceDetails: [bill], payable: { number: 'AP00001' },
+    }, undefined, async () => ({ values: profile })), /发票号码.*不一致/);
+    const form = context.pages().find(page => page.url().includes('static4form/'));
+    assert.equal(await form.evaluate(() => window.apWrites), 0);
+    assert.equal(await form.locator('[data-fieldmark=field8294_0] span').first().innerText(), '');
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}
+
+for (const [name, options, expectedAP, writes] of [
+  ['原值相同但非本次写入，不擅自重填', { priorAP: 'AP00001', linkedAP: '' }, '', 0],
+  ['出现其他单号时保留并提示', { linkedAP: 'AP00002' }, 'AP00002', 1],
+  ['补填后再清空时停止并提示', { linkedAP: '', onRefill: 'clearAP' }, '', 2],
+  ['补填后品牌被清空时重新核验七项', { linkedAP: '', onRefill: 'clearBrand' }, 'AP00001', 2],
+]) {
+  test('应付单联动' + name, async t => {
+    const context = await scenario(t, { existing: true, ...options });
+    const result = await preparePayment(context, {
+      ...payment, existingInvoicesOnly: true, invoices: [file('票.pdf')], invoiceDetails: [invoiceDetails[0]],
+      fields: { ...fields, paymentAmount: '142.50' }, payable: { number: 'AP00001' },
+    }, undefined, async () => ({ values: profile }));
+    const form = context.pages().find(page => page.url().includes('static4form/'));
+    assert.equal(await form.locator('[data-fieldmark=field8727_0] input').inputValue(), expectedAP);
+    assert.equal(await form.evaluate(() => window.apWrites), writes);
+    assert.equal(result.filled.includes('应付单号'), expectedAP === 'AP00001');
+    assert.equal(result.manual.some(m => m.includes('应付单号')), expectedAP !== 'AP00001');
+    assert.equal(result.filled.some(m => m.includes('费用归属')), options.onRefill !== 'clearBrand');
+    assert.equal(result.manual.some(m => m.includes('品牌')), options.onRefill === 'clearBrand');
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
   });
 }
 

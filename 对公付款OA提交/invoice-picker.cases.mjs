@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
-import { completeInvoiceScan } from './invoice-picker.mjs';
+import { completeInvoiceScan, resolveInvoiceLabel, validateExistingInvoices } from './invoice-picker.mjs';
 
 let browser;
 before(async () => { browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined }); });
@@ -67,7 +67,11 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
         if (e.key !== 'Enter') return;
         window.steps.push('search:' + search.value);
         if (${!!options.clearOnSearch}) selected.clear();
-        show();
+        const table = document.querySelector('.el-table');
+        if (search.value && !all.some(row => row.number === search.value)) {
+          table.setAttribute('aria-busy', 'true');
+          setTimeout(() => { show(); table.removeAttribute('aria-busy'); }, 300);
+        } else show();
       };
       show();
       window.upload = () => { dialog.hidden = false; };
@@ -93,6 +97,7 @@ async function fixture(t, list, invoiceDetails = [first], options = {}) {
   const uploads = [];
   const run = () => completeInvoiceScan({
     frame, page, invoiceDetails, invoices: invoiceDetails.map((_, i) => i + '.pdf'),
+    existingInvoicesOnly: options.existingInvoicesOnly,
     checkPicker() {}, checkForm() {}, progress() {}, payee: first.seller,
     async upload(files) { uploads.push(files); await frame.evaluate(() => window.upload()); },
   });
@@ -199,6 +204,7 @@ for (const [name, list, error] of [
   ['different date', [{ ...first, date: '2026-11-09' }], /开票日期/],
   ['different seller', [{ ...first, seller: '另一家公司' }], /销方名称/],
   ['reimbursed', [{ ...first, used: '已报销' }], /状态异常/],
+  ['unavailable row, not a tab', [{ ...first, used: '不可报销' }], /状态异常/],
   ['void', [{ ...first, status: '作废' }], /状态异常/],
   ['disabled', [{ ...first, disabled: true }], /不可选/],
 ]) {
@@ -253,3 +259,116 @@ test('missing local amount cannot match an existing invoice', async t => {
   assert.deepEqual(uploads, []);
   assert.deepEqual(await steps(), ['search:' + first.number]);
 });
+
+test('无关行的不可报销状态不阻止查找本单正常票', async t => {
+  const f = await fixture(t, [{ ...other, used: '不可报销' }, first]);
+  assert.deepEqual(await f.run(), new Map([[first.number, first.grossCents]]));
+  assert.deepEqual(f.uploads, []);
+});
+
+test('只引用时预检所有票号和金额，保留精确的零和负数', () => {
+  for (const bad of [[], [null], [{ ...first, number: '1' }], [{ ...first, grossCents: null }],
+    [{ ...first, grossCents: 0.1 }], [{ ...first, grossCents: Number.MAX_SAFE_INTEGER + 1 }]]) {
+    assert.throws(() => validateExistingInvoices(['票.pdf'], bad), /完整 20 位票号/);
+  }
+  assert.throws(() => validateExistingInvoices(['票.pdf', '重复.pdf'], [first, first]), /重复/);
+  validateExistingInvoices(['零.pdf', '负.pdf'], [{ ...first, grossCents: 0 }, { ...second, grossCents: -1 }]);
+});
+
+test('OA 票号仅在截短前后缀与完整提示一致时采用提示', () => {
+  const n = first.number;
+  for (const visible of ['', n, n.slice(0, 6) + '…', '...' + n.slice(-5), '123…890']) {
+    assert.equal(resolveInvoiceLabel(visible, n), n);
+  }
+  for (const text of ['999…', '123…999', other.number, '1234']) {
+    assert.throws(() => resolveInvoiceLabel(text, n), /不一致/);
+  }
+});
+
+test('普通浮层与背景票夹同时显示时只点识别结果的确定，然后引用', async t => {
+  const f = await cardFixture(t);
+  await f.frame.evaluate(() => {
+    const box = document.querySelector('[role=dialog]');
+    box.removeAttribute('role');
+    box.style.cssText = 'position:fixed;inset:0;background:white;z-index:40';
+  });
+  assert.deepEqual(await f.run(), new Map([[second.number, second.grossCents]]));
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['recognition', 'picker']);
+  assert.equal(f.uploads.length, 1);
+});
+
+test('两个识别结果重叠时不确认', async t => {
+  const f = await cardFixture(t);
+  await f.frame.evaluate(() => {
+    const original = window.upload;
+    window.upload = () => { original(); dialog.after(dialog.cloneNode(true)); };
+  });
+  await assert.rejects(f.run(), /多个识别结果/);
+  assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), []);
+});
+
+test('发票录入比搜索框先显示，等到列表加载后复用原票', async t => {
+  const f = await fixture(t, [first]);
+  await f.frame.evaluate(() => {
+    const controls = document.querySelectorAll('input[placeholder],.el-table,#summary');
+    controls.forEach(el => el.hidden = true);
+    setTimeout(() => controls.forEach(el => el.hidden = false), 1250);
+  });
+  assert.deepEqual(await f.run(), new Map([[first.number, first.grossCents]]));
+  assert.deepEqual(f.uploads, []);
+});
+
+for (const delay of [0, 1600]) test('没有加载标记的空结果不能触发录入，迟到毫秒 ' + delay, async t => {
+  const f = await fixture(t, [other]);
+  await f.frame.evaluate(delay => {
+    search.onkeydown = e => {
+      if (e.key !== 'Enter') return;
+      show();
+      if (delay) setTimeout(() => {
+        all.push({ ...all[0], number: search.value, used: '已使用' });
+        show();
+      }, delay);
+    };
+  }, delay);
+  await assert.rejects(f.run(), delay ? /状态异常/ : /未能确认/);
+  assert.deepEqual(f.uploads, []);
+  assert.deepEqual(await f.steps(), []);
+});
+
+for (const state of ['已使用', '无票', '未显示票号']) {
+  test('录入前查不可报销标签：' + state, async t => {
+    const f = await cardFixture(t);
+    await f.frame.evaluate(({ bill, state }) => {
+      const tabs = document.createElement('div');
+      tabs.innerHTML = '<button role="tab" aria-selected="true">可报销</button>' +
+        '<button role="tab" aria-selected="false">不可报销</button>';
+      document.body.prepend(tabs);
+      const initial = all.slice();
+      const denied = state === '无票' ? [] : [{ ...bill, used: '已使用', disabled: true }];
+      const filter = search.onkeydown;
+      [...tabs.children].forEach((tab, i) => tab.onclick = () => {
+        window.steps.push(tab.textContent);
+        [...tabs.children].forEach(btn => btn.setAttribute('aria-selected', String(tab === btn)));
+        all.splice(0, all.length, ...(i ? denied : initial));
+        search.value = '';
+        show();
+        search.onkeydown = e => {
+          filter(e);
+          if (i && state === '未显示票号') {
+            document.querySelectorAll('tbody tr td:nth-child(2)').forEach(td => td.textContent = '');
+          }
+        };
+      });
+    }, { bill: second, state });
+    if (state === '无票') {
+      assert.deepEqual(await f.run(), new Map([[second.number, second.grossCents]]));
+      assert.equal(f.uploads.length, 1);
+      assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')),
+        ['不可报销', '可报销', 'recognition', 'picker']);
+    } else {
+      await assert.rejects(f.run(), /不可报销/);
+      assert.deepEqual(f.uploads, []);
+      assert.deepEqual((await f.steps()).filter(s => !s.startsWith('search:')), ['不可报销']);
+    }
+  });
+}

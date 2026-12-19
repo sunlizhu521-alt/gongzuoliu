@@ -9,6 +9,11 @@ const groups = $('groups');
 const details = $('details');
 const confirmed = $('confirmed');
 const existingInvoicesOnly = $('existing-invoices-only');
+const invoiceWarning = element('p', '本次只引用已有发票，每张发票都须能读到完整 20 位票号和价税合计。请先核对发票，尚未上传附件。');
+invoiceWarning.className = 'hint issue';
+invoiceWarning.setAttribute('role', 'alert');
+invoiceWarning.hidden = true;
+$('invoice-options').after(invoiceWarning);
 const run = $('run');
 const status = $('status');
 const result = $('result');
@@ -193,7 +198,10 @@ function syncControls() {
   $('bankAccount').setCustomValidity(account && (!/^\d+$/.test(account) || !/[1-9]/.test(account)) ? '请核对账号，填写完整数字。' : '');
   const bankReady = !lookingUp && !awaitingChoice && (!$('bankName').required || $('bankName').value.trim())
     && /^\d+$/.test(account) && /[1-9]/.test(account) && (!manualBank || bankChecked.checked);
-  confirmed.disabled = details.disabled || !bankReady || uploadProblems(eligibleEntries()).length > 0
+  const entries = eligibleEntries();
+  invoiceWarning.hidden = !existingInvoicesOnly.checked || !entries.some(({ kind, invoice }) =>
+    kind === 'invoice' && (!/^\d{20}$/.test(invoice?.number) || !Number.isSafeInteger(invoice.grossCents)));
+  confirmed.disabled = details.disabled || !bankReady || !invoiceWarning.hidden || uploadProblems(entries).length > 0
     || Boolean(fileRows.querySelector('[data-edited]'));
   run.disabled = confirmed.disabled || !confirmed.checked;
   existingInvoicesOnly.disabled = details.disabled;
@@ -216,13 +224,14 @@ function showResult(value) {
   result.hidden = lines.length === 0;
 }
 
-function schedulePoll() {
+function schedulePoll(task) {
   clearTimeout(pollTimer);
-  if (workflowState === 'running') pollTimer = setTimeout(readStatus, 1100);
+  if (workflowState === 'running') pollTimer = setTimeout(readStatus, 1100, task);
 }
 
 function showWorkflow(data) {
   if (!Object.hasOwn(states, data.state)) throw new Error('本机助手返回了未知的运行状态。');
+  if (active && data.task !== active.task) throw new Error('本单和回执不匹配，请到 OA 核对。');
   connected = true;
   workflowState = data.state;
   if (!oaUrl.value && typeof data.oaUrl === 'string') oaUrl.value = data.oaUrl;
@@ -231,15 +240,21 @@ function showWorkflow(data) {
   if (active && workflowState === 'error' && data.retryable) active.attempted = false;
   showResult(data.result);
   syncControls();
-  schedulePoll();
+  schedulePoll(data.task);
 }
 
-async function readStatus() {
+function statusUrl(task) {
+  return Number.isSafeInteger(task) ? '/api/status?task=' + task : '/api/status';
+}
+
+async function readStatus(task) {
   try {
-    showWorkflow(await api('/api/status'));
+    const data = await api(statusUrl(task));
+    if (task && data.task !== task) throw new Error('本单和回执不匹配，请到 OA 核对。');
+    showWorkflow(data);
   } catch (error) {
     setStatus(error.message, 'error');
-    schedulePoll();
+    schedulePoll(task);
   }
 }
 
@@ -413,6 +428,7 @@ function openGroup(index) {
   $('date-hint').textContent = '';
   $('payable-number').value = $('payable-hint').textContent = '';
   active = drafts[index] ?? null;
+  history.replaceState({ task: active?.task }, '');
   existingInvoicesOnly.checked = false;
   $('invoice-options').open = false;
   for (const name of fields) $(name).value = active?.values[name] ?? '';
@@ -502,7 +518,10 @@ form.addEventListener('submit', async event => {
   setStatus('正在把本组资料交给本机助手…', 'running');
   try {
     const response = await api('/api/prepare', { method: 'POST', body: data });
+    draft.task = response.task;
     draft.attempted = true;
+    // Keep only the run number on this page, so a refresh cannot swap its receipt.
+    history.replaceState({ task: response.task }, '');
     showWorkflow(response);
   } catch (error) {
     setStatus(error.message, 'error');
@@ -513,16 +532,17 @@ form.addEventListener('submit', async event => {
 });
 
 async function connectBrowser() {
+  const task = history.state?.task;
   if (token) {
     form.hidden = false;
-    return readStatus();
+    return readStatus(task);
   }
   const keyName = 'payment-browser';
   // A reload of the same paired tab may resume status, never re-run the application.
   try {
     token = sessionStorage.getItem(keyName);
     if (token) {
-      showWorkflow(await api('/api/status'));
+      showWorkflow(await api(statusUrl(task)));
       form.hidden = false;
       return;
     }

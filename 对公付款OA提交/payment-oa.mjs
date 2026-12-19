@@ -1,5 +1,5 @@
 import { extname } from 'node:path';
-import { completeInvoiceScan } from './invoice-picker.mjs';
+import { completeInvoiceScan, resolveInvoiceLabel, validateExistingInvoices } from './invoice-picker.mjs';
 import { lookupExpense } from './expense-history.mjs';
 import { formatCents } from './payment-data.mjs';
 
@@ -120,12 +120,13 @@ async function fillText(page, selector, value, key) {
   }
   const input = await requireOne(visible(page.locator(selector)), '请在 OA 填写');
   const current = (await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim();
-  if (equal(current, value)) return;
+  if (equal(current, value)) return false;
   if (current && !(key === 'title' && current === `${WORKFLOW}-${await applicantName(page)}`)) throw new Error('已有其他内容，原值已保留');
   if (!await input.isEditable({ timeout: CONTROL_TIMEOUT })) throw new Error('请在 OA 填写');
   await input.fill(value, { timeout: CONTROL_TIMEOUT });
   await input.blur({ timeout: CONTROL_TIMEOUT });
   if (!equal((await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim(), value)) throw new Error('请核对 OA 显示值');
+  return true;
 }
 
 async function choose(page, field, value) {
@@ -605,7 +606,7 @@ async function startInvoiceScan(page, origin, invoices, invoiceDetails, payee, b
       throw new Error('未确认发票是否开始识别，请在当前 OA 窗口检查。');
     });
   }
-  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, payee, progress, upload, checkPicker,
+  return completeInvoiceScan({ page, frame, invoices, invoiceDetails, existingInvoicesOnly, payee, progress, upload, checkPicker,
     checkForm: () => assertNewForm(page, origin) });
 }
 
@@ -613,19 +614,27 @@ async function invoiceRows(page, expected) {
   const cells = await visible(page.locator('[data-fieldmark^="field10270_"]')).evaluateAll(nodes =>
     nodes.map(node => {
       const label = node.querySelector('.ant-select-selection__choice__content') || node;
-      return { id: node.dataset.fieldmark.split('_')[1], number: label.innerText.trim() || label.title || '' };
+      return { id: node.dataset.fieldmark.split('_')[1], text: label.innerText, title: label.title };
     }));
-  const rows = cells.filter(cell => cell.number);
+  const rows = cells.map(({ id, text, title }) => ({ id, number: resolveInvoiceLabel(text, title) })).filter(row => row.number);
   if (rows.length !== expected.size || new Set(rows.map(row => row.number)).size !== rows.length ||
+      new Set(rows.map(row => row.id)).size !== rows.length ||
       rows.some(row => !/^\d+$/.test(row.id) || !expected.has(row.number))) {
     throw new Error('OA 发票行已变化，已停止填写，请核对当前表单。');
   }
   return rows;
 }
 
+async function expenseDifference(page, id, values, allowBlank = false) {
+  for (const [code, key, label] of EXPENSE_FIELDS) {
+    if (!values[key]) continue;
+    const names = await selectedNames(page.locator(`[data-fieldmark="field${code}_${id}"]`));
+    if (!names.length && allowBlank) continue;
+    if (names.length !== 1 || names[0] !== values[key]) return label;
+  }
+}
+
 async function fillExpenseRow(page, origin, expected, { id, number }, values) {
-  const targets = EXPENSE_FIELDS.filter(([, key]) => values[key]);
-  const mark = code => 'field' + code + '_' + id;
   const verifyRow = async () => {
     await assertNewForm(page, origin);
     if (!(await invoiceRows(page, expected)).some(row => row.number === number && row.id === id)) {
@@ -634,27 +643,17 @@ async function fillExpenseRow(page, origin, expected, { id, number }, values) {
   };
   // Selecting the business department can also replace the cost department.
   // Check the whole row before the first selection, then verify after OA linkage.
-  const difference = async allowBlank => {
-    for (const [code, key, label] of targets) {
-      const names = await selectedNames(page.locator(`[data-fieldmark="${mark(code)}"]`));
-      if (!names.length && allowBlank) continue;
-      if (names.length !== 1 || names[0] !== values[key]) return label;
-    }
-  };
-  const conflict = await difference(true);
+  const conflict = await expenseDifference(page, id, values, true);
   if (conflict) return conflict + '已有其他内容，已保留原值，请复核该行费用归属';
-  for (const [code, key, label, dialog] of targets) {
+  for (const [code, key, label, dialog] of EXPENSE_FIELDS) {
+    if (!values[key]) continue;
     await verifyRow();
     try {
-      await chooseLookup(page, mark(code), dialog, values[key]);
+      await chooseLookup(page, 'field' + code + '_' + id, dialog, values[key]);
     } catch {
       return label + '未核实，请复核该行费用归属';
     }
   }
-  await page.waitForTimeout(300);
-  await verifyRow();
-  const missing = await difference(false);
-  if (missing) return missing + '联动后回读不符，请复核该行费用归属';
 }
 
 async function fillDetails(page, origin, fields, expected, payable, filled, manual, findExpense, progress) {
@@ -662,16 +661,18 @@ async function fillDetails(page, origin, fields, expected, payable, filled, manu
   const rows = await invoiceRows(page, expected);
   const payeeIsCurrent = async () => fields.payee && filled.includes('收款单位') &&
     (await page.locator('input#field6744').inputValue({ timeout: CONTROL_TIMEOUT })).trim() === fields.payee;
+  let ap;
   if (payable?.number && rows.length === 1 && await payeeIsCurrent()) {
     const selector = '[data-fieldmark="field8727_' + rows[0].id + '"] input:not([type=hidden])';
     try {
-      await fillText(page, selector, payable.number, 'payable');
-      filled.push('应付单号');
+      const written = await fillText(page, selector, payable.number, 'payable');
+      ap = { selector, written };
     } catch {
       manual.push('应付单号未能回填，已保留原值，请核对助手中的编号');
     }
   } else manual.push(payable?.number ? '应付单号无法确认对应行，请在 OA 核对' : payable?.reason || '在发票明细填写应付单号');
 
+  const expenses = [];
   const companies = await selectedNames(page.locator('[data-fieldmark="field6720"]'));
   if (fields.company && filled.includes('业务所属公司') && companies.length === 1 && companies[0] === fields.company && await payeeIsCurrent() &&
       await visible(page.locator('[data-fieldmark^="field8294_"]')).count()) {
@@ -681,24 +682,48 @@ async function fillDetails(page, origin, fields, expected, payable, filled, manu
       const count = history.values.subject ? 7 : 6;
       progress('正在逐行填写并核对费用归属，每行 ' + count + ' 项。');
       for (const row of rows) {
-        const prefix = '发票尾号' + row.number.slice(-5) + '的';
         const issue = await fillExpenseRow(page, origin, expected, row, history.values);
-        if (issue) manual.push(prefix + issue);
-        else filled.push(prefix + (history.values.subject
-          ? '费用归属（' + history.values.subject + '）' : '部门、站点、品牌、店铺和产品线（6 项）'));
-        progress(issue ? '该行费用归属未全部核验，请查看助手提示。' : '该行费用归属已回读核对 ' + count + ' 项。');
+        expenses.push({ row, values: history.values, issue, count });
       }
     }
   } else manual.push('请在 OA 核对费用归属');
 
-  await assertNewForm(page, origin);
-  const finalRows = await invoiceRows(page, expected);
+  // OA can change AP when the subject is selected, or reset a cost field on AP blur.
+  // Only restore a value we actually wrote, once, on the same invoice and payee.
+  const verifyRows = async () => {
+    await assertNewForm(page, origin);
+    const current = await invoiceRows(page, expected);
+    if (rows.some(row => !current.some(cell => cell.id === row.id && cell.number === row.number))) {
+      throw new Error('OA 发票对应行变化，请在当前表单核对。');
+    }
+  };
+  if (ap || expenses.length) await page.waitForTimeout(300);
+  await verifyRows();
+  if (ap) {
+    const input = visible(page.locator(ap.selector));
+    const read = async () => await input.count() === 1 ? (await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim() : null;
+    if (ap.written && await read() === '' && await payeeIsCurrent()) {
+      await fillText(page, ap.selector, payable.number, 'payable').catch(() => {});
+      await page.waitForTimeout(300);
+      await verifyRows();
+    }
+    if (await payeeIsCurrent() && await read() === payable.number) filled.push('应付单号');
+    else manual.push('应付单号联动后回读不符，请核对助手中的编号及收款单位');
+  }
+  for (const { row, values, issue, count } of expenses) {
+    const prefix = '发票尾号' + row.number.slice(-5) + '的';
+    const missing = !issue && await expenseDifference(page, row.id, values);
+    if (issue || missing) manual.push(prefix + (issue || missing + '联动后回读不符，请复核该行费用归属'));
+    else filled.push(prefix + (values.subject
+      ? '费用归属（' + values.subject + '）' : '部门、站点、品牌、店铺和产品线（6 项）'));
+    progress(issue || missing ? '该行费用归属未全部核验，请查看助手提示。' : '该行费用归属已回读核对 ' + count + ' 项。');
+  }
   const total = [...expected.values()].reduce((sum, amount) => sum + amount, 0);
   const target = fields.paymentAmount || formatCents(total);
   const paid = visible(page.locator('[data-fieldmark="field6739"]'));
   if (await paid.count() === 1 && centsText(await paid.innerText()) === centsText(target)) filled.push('付款金额已核对');
   else manual.push('OA 付款金额与核对金额不一致或未显示，请核实');
-  for (const { id, number } of finalRows) {
+  for (const { id, number } of rows) {
     const amount = visible(page.locator('[data-fieldmark="field8296_' + id + '"] input:not([type=hidden])'));
     if (await amount.count() !== 1 || centsText(await amount.inputValue()) !== formatCents(expected.get(number))) {
       manual.push('请核对发票尾号' + number.slice(-5) + '的本次分摊金额');
@@ -779,6 +804,7 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
   const url = new URL(oaUrl);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('请填写有效的公司 OA 地址。');
   validateFiles(invoices, attachments);
+  if (existingInvoicesOnly) validateExistingInvoices(invoices, invoiceDetails);
   const compact = value => value?.normalize('NFKC').replace(/\s+/gu, '');
   if (invoiceDetails.some(i => i?.seller && compact(i.seller) !== compact(fields.payee) ||
       i?.buyer && fields.company && compact(i.buyer) !== compact(fields.company))) {

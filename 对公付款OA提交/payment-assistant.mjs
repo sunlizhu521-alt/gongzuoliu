@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { previewInvoice, readInvoice } from './invoice.mjs';
+import { validateExistingInvoices } from './invoice-picker.mjs';
 import { readContract } from './contract-reader.mjs';
 import { lookupBank } from './bank-reader.mjs';
 import { readPayables } from './ap-reader.mjs';
@@ -139,6 +140,7 @@ async function parsePayment(request, findBank, parsePayables) {
     return list;
   }
   const invoices = await load(invoiceFiles, true);
+  if (input.existingInvoicesOnly) validateExistingInvoices(invoices, invoiceDetails);
   const attachments = await load(attachmentFiles, false);
   const batches = [];
   for (const file of await load(payableFiles, false)) {
@@ -211,6 +213,8 @@ export async function startPaymentServer({
   let pairedToken = null;
   const settings = await readFile(settingsPath, 'utf8').then(JSON.parse).catch(() => ({}));
   let status = { state: 'idle', message: '', oaUrl: oaOrigin(settings?.oaUrl) };
+  // An idle observer follows the latest run. Each submitting window polls its own receipt.
+  const tasks = new Map();
   let accepting = false;
   let sequence = 0;
   let origin;
@@ -246,6 +250,11 @@ export async function startPaymentServer({
       return send(response, 403, { error: '请从本机助手操作。' });
     }
     if (request.method === 'GET' && request.url === '/api/status') return send(response, 200, status);
+    const taskQuery = /^\/api\/status\?task=(\d+)$/.exec(request.url);
+    if (request.method === 'GET' && taskQuery) {
+      const receipt = tasks.get(Number(taskQuery[1]));
+      return receipt ? send(response, 200, receipt) : send(response, 404, { error: '找不到本次填表记录，请核对 OA。' });
+    }
     const preview = request.method === 'POST' && previewSteps.get(request.url);
     if (preview) {
       const step = trackStep(log, '正在' + preview + '…');
@@ -293,7 +302,9 @@ export async function startPaymentServer({
         return send(response, 409, { error: '本次启动已处理过其中的发票，请到 OA 核对票夹和付款单。' });
       }
       step.update(`资料核对通过，普通附件 ${input.attachments.length} 份，其中发票 ${input.invoices.length} 张。`);
-      status = { state: 'running', message: '正在打开 OA。若出现登录页，请在 OA 登录。', oaUrl: input.oaUrl };
+      const current = { task, state: 'running', message: '正在打开 OA。若出现登录页，请在 OA 登录。', oaUrl: input.oaUrl };
+      tasks.set(task, current);
+      status = current;
       await mkdir(dirname(settingsPath), { recursive: true }).then(() =>
         writeFile(settingsPath, JSON.stringify({ ...settings, oaUrl: input.oaUrl }), { mode: 0o600 })).catch(() => {});
       void (async () => {
@@ -304,12 +315,12 @@ export async function startPaymentServer({
         };
         try {
           const result = await prepare(await getContext(), { ...input, onSubmission: report }, (message, progress) => {
-            status.message = message;
+            current.message = message;
             if (progress?.filesMayHaveBeenSent && !filesMayHaveBeenSent) markAttempt();
             step.update(message);
           });
           if (!filesMayHaveBeenSent) markAttempt();
-          status = { ...status, state: 'review', message: result.message, result };
+          Object.assign(current, { state: 'review', message: result.message, result });
           if (result.scanVerified && result.attachmentNames && result.manual) {
             report(`已核对 ${result.invoiceCount} 张发票和 ${result.attachmentNames.length} 份附件。助手列出 ${result.manual.length} 项待复核内容。`);
           }
@@ -318,13 +329,13 @@ export async function startPaymentServer({
           const detail = error instanceof Error ? error.message.split('\n')[0] : '';
           const message = detail && !/Timeout|closed|Target page|net::/i.test(detail)
             ? detail : 'OA 页面未完成处理。请检查打开的 OA 表单和票夹。';
-          status = { ...status, state: 'error', message, retryable: !filesMayHaveBeenSent };
+          Object.assign(current, { state: 'error', message, retryable: !filesMayHaveBeenSent });
           report('填表中断，助手未提交。请查看助手和 OA 提示。' + (filesMayHaveBeenSent ? '资料可能已上传，请勿重复运行。' : ''));
         } finally {
           step.stop();
         }
       })();
-      return send(response, 202, status);
+      return send(response, 202, current);
     } catch (error) {
       step.stop();
       report('资料未通过核对，未进入 OA。请查看助手提示。');

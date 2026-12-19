@@ -294,7 +294,17 @@ test('local server requires confirmation, prepares both invoice destinations and
   options = [bank, { ...bank, bankAccount: '123456789' }];
   assert.equal((await send()).status, 400);
   options = [bank];
-  assert.equal((await send()).status, 202);
+  const missing = await send({ existingInvoicesOnly: true });
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /完整 20 位票号和价税合计/);
+  assert.equal(calls.length, 0);
+  const accepted = await send();
+  assert.equal(accepted.status, 202);
+  const { task } = await accepted.json();
+  assert.ok(Number.isSafeInteger(task));
+  const taskStatus = id => fetch(url.origin + '/api/status?task=' + id, { headers });
+  assert.equal((await taskStatus(task + 1)).status, 404);
+  assert.equal((await (await taskStatus(task)).json()).state, 'running');
   assert.match(logs.at(-1), /模拟扫描/);
   const count = logs.length;
   await fetch(url.origin + '/api/status', { headers });
@@ -316,6 +326,9 @@ test('local server requires confirmation, prepares both invoice destinations and
     await delay(10);
   }
   assert.match(logs.at(-1), /未保存、未提交/);
+  const receipt = await (await taskStatus(task)).json();
+  assert.equal(receipt.task, task);
+  assert.equal(receipt.state, 'review');
   const repeat = await send();
   assert.equal(repeat.status, 409);
   assert.match((await repeat.json()).error, /已处理过/);

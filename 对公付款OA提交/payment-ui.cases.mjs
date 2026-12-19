@@ -162,6 +162,11 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await page.getByText('已录入发票的重测选项').click();
   await at('existing-invoices-only').check();
   assert.ok(await at('run').isDisabled());
+  assert.ok(await at('confirmed').isDisabled());
+  assert.ok(await page.getByText(/完整 20 位票号和价税合计/).isVisible());
+  assert.equal(calls.length, 0);
+  await at('existing-invoices-only').uncheck();
+  assert.ok(await page.getByText(/完整 20 位票号和价税合计/).isHidden());
   await at('confirmed').check();
   await at('run').click();
   await page.getByText(/已勾选并核对 1 张发票/).waitFor();
@@ -175,7 +180,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   calls[0].onSubmission('提交成功，已收到本单 OA 提交成功回执。');
   assert.match(output.at(-1), /^\[第 1 单\] 提交成功/);
   assert.equal(calls[0].fields.bankAccount, other.bankAccount);
-  assert.equal(calls[0].existingInvoicesOnly, true);
+  assert.equal(calls[0].existingInvoicesOnly, false);
   assert.equal(calls[0].fields.bankCode, other.bankCode);
   assert.equal(calls[0].fields.bankName, other.bankName);
   assert.ok(!Object.hasOwn(calls[0].fields, 'oaBankName'));
@@ -212,4 +217,97 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(await at('result').isHidden(), true);
   assert.equal(previews.length, previousReads);
   assert.deepEqual(errors, []);
+});
+
+// Generate a small text PDF so preview and server validation both read the same synthetic invoice.
+function invoicePdf(number, amount) {
+  const lines = ['发票号码：' + number, '价税合计（小写）￥' + amount, '开票日期：2026年12月09日'];
+  const chars = [...new Set(lines.join(''))];
+  const stream = 'BT /F 10 Tf 10 700 Td ' + lines.map(line =>
+    '<' + Buffer.from([...line].map(c => chars.indexOf(c) + 65)).toString('hex') + '> Tj 0 -20 Td').join(' ') + ' ET';
+  const cmap = 'begincmap 1 begincodespacerange <00> <FF> endcodespacerange ' + chars.length + ' beginbfchar\n' +
+    chars.map((c, i) => '<' + (65 + i).toString(16) + '> <' + c.charCodeAt(0).toString(16).padStart(4, '0') + '>').join('\n') + '\nendbfchar endcmap';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>',
+    '<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>',
+    '<< /Length ' + cmap.length + ' >>\nstream\n' + cmap + '\nendstream',
+  ];
+  let pdf = '%PDF-1.4\n';
+  let xref = 'xref\n0 7\n0000000000 65535 f \n';
+  for (const [i, obj] of objects.entries()) {
+    xref += String(pdf.length).padStart(10, '0') + ' 00000 n \n';
+    pdf += (i + 1) + ' 0 obj\n' + obj + '\nendobj\n';
+  }
+  return Buffer.from(pdf + xref + 'trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n' + pdf.length + '\n%%EOF');
+}
+
+test('只引用预检金额，两个配对窗口连续运行时各自只显示本单回执', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'oa-paired-'));
+  const settingsPath = join(dir, 'settings.json');
+  const calls = [];
+  const server = await startPaymentServer({
+    settingsPath, getContext: () => ({}),
+    findBank: async () => ({ options: [{ bankName: '样本银行', bankAccount: '0001234567', bankCode: '123456789012' }], warnings: [] }),
+    prepare: async (_, input) => {
+      calls.push(input);
+      return { attachmentNames: input.attachments.map(f => f.name), message: '模拟填表完成' };
+    },
+  });
+  t.after(async () => { await server.close(); await rm(dir, { recursive: true, force: true }); });
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+  t.after(() => browser.close());
+  const a = await browser.newPage(), b = await browser.newPage();
+  a.setDefaultTimeout(6000);
+  b.setDefaultTimeout(6000);
+  await a.goto(server.url);
+  await b.goto(new URL(server.url).origin);
+  await b.locator('#pair:enabled').waitFor();
+  await approveBrowser(await b.locator('#pair-code').innerText(), settingsPath);
+  await b.locator('#pair').click();
+  async function select(page, name, number, amount) {
+    const folder = join(dir, name);
+    await mkdir(folder);
+    await writeFile(join(folder, '发票' + name + '.pdf'), invoicePdf(number, amount));
+    await page.locator('#folder:enabled').setInputFiles(folder);
+    await page.locator('#payee:enabled').fill('测试单位' + name);
+    await page.locator('#oaUrl').fill('https://oa.example.invalid/');
+    await page.locator('#confirmed:enabled').waitFor();
+    assert.equal(await page.locator('#existing-invoices-only').isChecked(), false);
+    await page.getByText('已录入发票的重测选项').click();
+    await page.locator('#existing-invoices-only').check();
+  }
+  await select(a, '无金额', '1'.repeat(20), '');
+  assert.ok(await a.locator('#confirmed').isDisabled());
+  assert.ok(await a.getByText(/完整 20 位票号和价税合计/).isVisible());
+  assert.equal(calls.length, 0);
+  await select(a, '甲', '2'.repeat(20), '10.00');
+  await select(b, '乙', '3'.repeat(20), '30.01');
+  // Delay A's first poll until B finishes, independent of browser scheduling.
+  const gate = Promise.withResolvers();
+  await a.route('**/api/status*', async route => { await gate.promise; await route.continue(); });
+  try {
+    for (const page of [a, b]) {
+      await page.locator('#confirmed').check();
+      const accepted = page.waitForResponse(response => response.url().endsWith('/api/prepare'));
+      await page.locator('#run').click();
+      assert.equal((await accepted).status(), 202);
+    }
+    await b.locator('#result').waitFor();
+  } finally { gate.resolve(); }
+  await a.locator('#result').waitFor();
+  assert.deepEqual(calls.map(c => [c.existingInvoicesOnly, c.invoiceDetails[0].grossCents]), [[true, 1000], [true, 3001]]);
+  assert.equal(await a.locator('#result dd').innerText(), '发票甲.pdf');
+  assert.equal(await b.locator('#result dd').innerText(), '发票乙.pdf');
+  await a.reload();
+  await a.locator('#result').waitFor();
+  assert.equal(await a.locator('#groups option').count(), 0);
+  assert.equal(await a.locator('#result dd').innerText(), '发票甲.pdf');
+  await b.reload();
+  await b.locator('#result').waitFor();
+  assert.equal(await b.locator('#result dd').innerText(), '发票乙.pdf');
+  await select(a, '丙', '4'.repeat(20), '4.00');
+  assert.ok(await a.locator('#result').isHidden());
 });
