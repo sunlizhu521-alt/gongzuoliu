@@ -228,7 +228,10 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
               if (mode === 'blank' || mode === 'editable') return;
               line.textContent = mode === 'conflict' ? '111111111111' : code;
             };
-            if (mode === 'delayed') setTimeout(link, 350);
+            if (mode === 'transition') {
+              selected.textContent = code;
+              setTimeout(link, 450);
+            } else if (mode === 'delayed') setTimeout(link, 350);
             else link();
             if (mode === 'cleared') document.querySelector('#field6746').onblur = () => {
               setTimeout(() => { line.textContent = ''; }, 80);
@@ -568,7 +571,7 @@ for (const bankMode of ['blank', 'conflict', 'cleared']) {
   });
 }
 
-for (const bankMode of ['editable', 'delayed', 'preselected']) {
+for (const bankMode of ['editable', 'delayed', 'preselected', 'transition']) {
   test('列表银行名称截短且无完整标题，双击行号后精确核对三项 ' + bankMode, async t => {
     const context = await scenario(t, { bankMode, shortName: true, codeOnly: bankMode === 'editable' });
     const result = await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [] });
@@ -602,9 +605,15 @@ for (const duplicate of [false, true]) {
     const bankOptions = [['另一家银行支行', fields.bankCode]];
     if (duplicate) bankOptions.push([fields.bankName, fields.bankCode]);
     const context = await scenario(t, { bankOptions, shortName: true, codeOnly: true });
+    const steps = [];
     await assert.rejects(preparePayment(context, {
       oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
-    }), /银行信息未核验/);
+    }, message => steps.push(message)), error => {
+      assert.match(error.message, duplicate ? /银行信息未核验.*行号未唯一/ : /银行信息未核验.*另一家银行支行.*尾号 8901/);
+      assert.ok(!error.message.includes(fields.bankCode));
+      return true;
+    });
+    assert.doesNotMatch(steps.join(' '), /另一家银行支行|8901|012345678901/);
     const form = context.pages().find(p => p.url().includes('static4form/'));
     assert.equal(await form.evaluate(() => window.bankQueries[0]), fields.bankCode);
     assert.deepEqual(await form.evaluate(() => window.bankPicks), duplicate ? [] : [['dblclick', true, fields.bankCode]]);

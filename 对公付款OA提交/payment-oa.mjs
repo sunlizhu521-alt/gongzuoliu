@@ -239,10 +239,21 @@ async function detailOption(dialog, value) {
 const bankSelection = '.ant-select-selection__choice__content, .ant-select-selection-item, .ant-select-selection-selected-value';
 
 async function bankNames(scope) {
-  return visible(scope.locator(bankSelection)).evaluateAll(nodes => nodes.map(node => {
-    const text = node.innerText.trim();
-    return /…|\.\.\.$/.test(text) ? node.title || text : text;
-  }).filter(Boolean));
+  return visible(scope.locator(bankSelection)).evaluateAll(nodes => nodes
+    .filter(node => !nodes.some(child => child !== node && node.contains(child))).map(node => {
+      const text = node.innerText.trim();
+      const title = node.closest('[title]')?.title?.trim();
+      const prefix = text.replace(/(?:…+|\.{3})$/, '');
+      return prefix !== text && prefix && title?.startsWith(prefix) ? title : text;
+    }).filter(Boolean));
+}
+
+// Only show the diagnostic on the local assistant, never in terminal logs.
+function bankMismatch(names, codes) {
+  const displayed = names.map(n => compactBank(n).replace(/\d{5,}/g, '***').slice(0, 48)).join('、');
+  const tails = [...new Set(codes.filter(c => /^\d{12}$/.test(c)).map(c => c.slice(-4)))];
+  const suffix = tails.length ? '行号尾号 ' + tails.join('、') : '未读到完整行号';
+  return new Error('OA 收款银行不一致。实际显示「' + (displayed || '空白') + '」，' + suffix + '。请与维度表核对。');
 }
 
 async function chooseLookup(page, field, dialogName, value, bankCode = '') {
@@ -330,11 +341,15 @@ async function checkBank(page, origin, fields, { fill = false } = {}) {
       throw new Error('OA 收款单位已变更，请核对。');
     }
     const names = await bankNames(bank);
-    if (names.length && (names.length !== 1 || compactBank(names[0]) !== compactBank(bankName))) {
-      throw new Error('OA 收款银行名称与所选银行不一致。');
-    }
     const { input, codes } = await bankLine(page);
-    if (bankCode && codes.some(code => code !== bankCode)) throw new Error('OA 收款银行行号与维度表不一致。');
+    if ((names.length && (names.length !== 1 || compactBank(names[0]) !== compactBank(bankName))) ||
+        (bankCode && codes.some(code => code !== bankCode))) {
+      // During linkage the control can momentarily show the routing number instead of the name.
+      if (Date.now() - started >= 1500) throw bankMismatch(names, codes);
+      readySince = 0;
+      await page.waitForTimeout(100);
+      continue;
+    }
     const current = compactBank(await account.inputValue({ timeout: CONTROL_TIMEOUT }));
     if (current && current !== bankAccount) throw new Error('收款账号已有其他内容，原值已保留。');
     missing = !names.length ? '收款银行名称' : bankCode && !codes.length ? '收款银行行号' : !current ? '收款账号' : '';
@@ -478,8 +493,10 @@ async function fillFields(page, origin, fields, hasInvoices, progress) {
       }
     } catch (error) {
       const reason = error.message.split('\n')[0];
-      progress(reason.includes('行号') ? '收款银行行号未核验，已暂停上传，请核对 OA 和维度表。' : '收款银行或账号未核验，已暂停上传。');
-      throw new Error(`银行信息未核验，已暂停上传。${reason.length < 35 ? reason : '请在 OA 核对收款银行和账号。'}`);
+      const mismatch = reason.startsWith('OA 收款银行不一致。');
+      progress(mismatch ? '银行信息与维度表未匹配，已暂停上传，请查看助手中的银行名称和行号尾号。'
+        : reason.includes('行号') ? '收款银行行号未核验，已暂停上传，请核对 OA 和维度表。' : '收款银行或账号未核验，已暂停上传。');
+      throw new Error(`银行信息未核验，已暂停上传。${mismatch || reason.length < 35 ? reason : '请在 OA 核对收款银行和账号。'}`);
     }
   }
   return { filled, manual };
