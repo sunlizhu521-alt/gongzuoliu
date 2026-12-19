@@ -148,6 +148,7 @@ function showState(data) {
   let message = data.message || defaultMessage[state];
   if (state === 'saved') {
     if (!currentDraftId) message = '未取得有效的草稿编号，已停止。请到 OA 核对当前合同。';
+    else if (data.batchMessage) message += data.batchMessage;
     else if (selectedFiles.length <= 1) message += '回到此页可继续处理下一份。';
     else if (fileIndex + 1 === selectedFiles.length) message += '本批处理结束，请核对草稿记录。';
     else if (!batchActive) message += '本批已暂停，确认后可继续处理下一份。';
@@ -262,7 +263,11 @@ async function importContract(index, runAfterImport = false) {
   try {
     const data = await api('/api/import', {
       method: 'POST',
-      headers: { 'x-file-name': encodeURIComponent(file.name), 'x-contract-selection': selectionId },
+      headers: {
+        'x-file-name': encodeURIComponent(file.name),
+        'x-contract-selection': selectionId,
+        'x-contract-position': `${index + 1}/${selectedFiles.length}`,
+      },
       body: file,
     });
     const conflicts = fillImported(data);

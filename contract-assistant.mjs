@@ -70,6 +70,18 @@ function uploadSelectionId(request) {
   return selectionId.toLowerCase();
 }
 
+function uploadPosition(request, selectionId) {
+  const position = request.headers['x-contract-position'];
+  if (position === undefined) return undefined;
+  const match = typeof position === 'string' && /^([1-9]\d*)\/([1-9]\d*)$/u.exec(position);
+  const index = Number(match?.[1]);
+  const total = Number(match?.[2]);
+  if (!selectionId || !Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index > total) {
+    throw new Error('合同批次进度无效，请重新选择文件。');
+  }
+  return { index, total };
+}
+
 async function openReviewForm(context, oaUrl) {
   const origin = new URL(oaUrl).origin;
   const destination = new URL('/wui/index.html#/main/workflow/add?menuIds=1,12&menuPathIds=1,12', origin);
@@ -117,6 +129,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
   let form;
   let input;
   let attachment;
+  let batch;
   let paymentReview = [];
   let importing = false;
   let origin;
@@ -145,10 +158,23 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
     }
     const completedAttachment = attachment;
     logProgress(existing ? `本批草稿 ID ${requestId}。` : `已保存草稿 ID ${requestId}。请在 OA 复核。`);
+    let batchMessage;
+    if (completedAttachment?.position) {
+      const { index, total } = completedAttachment.position;
+      const confirmed = completedAttachment.batch.confirmed;
+      const firstReceiptAtPosition = !confirmed.has(index);
+      confirmed.add(index);
+      if (index === total || confirmed.size === total) {
+        batchMessage = confirmed.size === total
+          ? `本批已完成，已确认 ${confirmed.size}/${total} 份合同的草稿。请在 OA 复核。`
+          : `本批已结束，已确认 ${confirmed.size}/${total} 份合同的草稿，另有 ${total - confirmed.size} 份待处理。请在 OA 复核。`;
+        if (firstReceiptAtPosition) logProgress(batchMessage, '');
+      }
+    }
     attachment = undefined;
     const message = existing ? `这份合同在本批已有草稿记录 ${requestId}。请在 OA 复核。`
       : `草稿 ${requestId} 已保存。请在 OA 复核后提交。`;
-    setStatus('saved', message, { requestId });
+    setStatus('saved', message, { requestId, batchMessage });
     if (completedAttachment) await rm(dirname(completedAttachment.file), { recursive: true, force: true }).catch(() => {});
   }
 
@@ -215,8 +241,14 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
       let name = '';
       try {
         name = uploadName(request);
-        logProgress('已选择，正在读取合同。', name);
         const selectionId = uploadSelectionId(request);
+        const position = uploadPosition(request, selectionId);
+        if (position && batch?.selectionId !== selectionId) {
+          batch = { selectionId, total: position.total, confirmed: new Set() };
+        }
+        if (position && position.total !== batch.total) throw new Error('合同批次件数发生变化，请重新选择文件。');
+        const progress = position ? `第 ${position.index}/${position.total} 份，` : '';
+        logProgress(`${progress}已选择，正在读取合同。`, name);
         const bytes = await readBody(request, MAX_CONTRACT_BYTES);
         const report = await readPurchaseContract(name, bytes);
         const advanceConflict = report.notices.indexOf(ADVANCE_CONFLICT_NOTICE);
@@ -232,7 +264,7 @@ export async function serveAssistant(context, settingsPath = join(source, 'local
         const file = join(directory, name);
         await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
         const prior = attachment;
-        attachment = { file, selectionId };
+        attachment = { file, selectionId, position, batch: position ? batch : undefined };
         input = undefined;
         form = undefined;
         paymentReview = PAYMENT_FIELDS.filter(field => report.fields[field] === '');

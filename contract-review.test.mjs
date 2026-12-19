@@ -733,8 +733,8 @@ async function startMockDraftAssistant(t, { transform = html => html, log, payme
   }
   const send = (path, body) => api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const contract = purchaseContractFile({ filename: '测试合同.docx', supplier: '测试供应商', amount: '82.50', terms: '货到付款。' });
-  const importContract = (file = contract) => api('/api/import', {
-    method: 'POST', body: file.buffer, headers: { 'x-file-name': encodeURIComponent(file.name) },
+  const importContract = (file = contract, headers = {}) => api('/api/import', {
+    method: 'POST', body: file.buffer, headers: { 'x-file-name': encodeURIComponent(file.name), ...headers },
   });
   const run = (number, extra = {}) => send('/api/run', {
     oaUrl, fields: { ...scenarioFields, 合计金额: '82.50', ...(number ? { 关联采购备货流程: number } : {}), ...extra },
@@ -1027,6 +1027,7 @@ test('one click saves the whole batch in order and uses a fresh ID for each file
   const receipts = ['78101', '76002', '78102'];
   const imports = [];
   const selections = [];
+  const positions = [];
   const saves = [];
   const operations = [];
   const wizard = await openWizardFixture(t, (path, request) => {
@@ -1034,6 +1035,7 @@ test('one click saves the whole batch in order and uses a fresh ID for each file
       const index = imports.length;
       imports.push(request.postDataBuffer());
       selections.push(request.headers()['x-contract-selection']);
+      positions.push(request.headers()['x-contract-position']);
       operations.push('import ' + index);
       return { fields: { ...batchFields, 合计金额: amounts[index] ?? amounts[0] } };
     }
@@ -1064,6 +1066,7 @@ test('one click saves the whole batch in order and uses a fresh ID for each file
   assert.deepEqual(imports, documents.map(document => document.buffer));
   assert.match(selections[0], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu);
   assert.deepEqual(selections, documents.map(() => selections[0]));
+  assert.deepEqual(positions, ['1/3', '2/3', '3/3']);
   assert.deepEqual(saves.map(save => save.fields.合计金额), amounts);
   assert.deepEqual(await results.locator('li').allTextContents(), filenames.map((file, index) =>
     `${index + 1}. ${file} · 草稿记录 ID ${receipts[index]}`));
@@ -1074,6 +1077,7 @@ test('one click saves the whole batch in order and uses a fresh ID for each file
   assert.equal(selections.length, 4);
   assert.match(selections[3], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu);
   assert.notEqual(selections[3], selections[0]);
+  assert.equal(positions[3], '1/3');
 });
 
 test('uses the first chosen classification as batch defaults while reading each amount separately', async t => {
@@ -1372,3 +1376,57 @@ test('batch skips historical receipts, reuses a same-selection receipt and only 
     await verifyNoSubmit(form);
   }
 });
+
+for (const skipMiddle of [false, true]) {
+  const kind = skipMiddle ? 'partial' : 'complete';
+  test(`logs the ${kind} batch summary only once after the last confirmed draft`, async t => {
+    const logs = [];
+    const app = await startMockDraftAssistant(t, { log: line => logs.push(line) });
+    const files = ['第一份.test.docx', '中间一份.test.docx', '最后一份.test.docx'];
+    const amounts = ['74.50', '82.50', '85.50'];
+    const documents = batchFiles(files, amounts);
+    const selection = 'a08fd4ed-e975-421f-aeaa-56d2862ac949';
+    const positionHeaders = index => ({ 'x-contract-selection': selection, 'x-contract-position': `${index + 1}/3` });
+    const summaries = () => logs.filter(line => /^【合同评审】本批已(?:完成|结束)/.test(line));
+    const savedIds = [];
+
+    for (const [index, file] of documents.entries()) {
+      if (skipMiddle && index === 1) {
+        const invalid = { ...file, buffer: Buffer.from('无法解析的模拟附件') };
+        assert.equal((await app.importContract(invalid, positionHeaders(index))).status, 400);
+        assert.deepEqual(summaries(), []);
+        continue;
+      }
+      assert.equal((await app.importContract(file, positionHeaders(index))).status, 200);
+      assert.equal((await app.run(undefined, { 合计金额: amounts[index] })).status, 200);
+      const saved = await app.waitForState('saved');
+      savedIds.push(saved.requestId);
+      assert.ok(logs.includes(`【合同评审】${files[index].replace(/\.docx$/, '')} · 已保存草稿 ID ${saved.requestId}。请在 OA 复核。`));
+      if (index < documents.length - 1) {
+        assert.equal(saved.batchMessage, undefined);
+        assert.deepEqual(summaries(), []);
+      }
+    }
+
+    const expected = skipMiddle
+      ? '本批已结束，已确认 2/3 份合同的草稿，另有 1 份待处理。请在 OA 复核。'
+      : '本批已完成，已确认 3/3 份合同的草稿。请在 OA 复核。';
+    assert.equal((await app.waitForState('saved')).batchMessage, expected);
+    assert.deepEqual(summaries(), [`【合同评审】${expected}`]);
+    assert.equal(savedIds.length, skipMiddle ? 2 : 3);
+
+    const lastIndex = documents.length - 1;
+    assert.equal((await app.importContract(documents[lastIndex], positionHeaders(lastIndex))).status, 200);
+    const replay = await app.run(undefined, { 合计金额: amounts[lastIndex] });
+    assert.equal(replay.body.state, 'saved');
+    assert.equal(replay.body.requestId, savedIds.at(-1));
+    assert.deepEqual(summaries(), [`【合同评审】${expected}`]);
+    assert.equal(app.formCount(), savedIds.length);
+    for (const id of savedIds) {
+      const form = app.context.pages().find(page => page.url().includes(`requestid=${id}`));
+      assert.ok(form);
+      assert.equal(await form.evaluate(() => window.saveCount), 1);
+      await verifyNoSubmit(form);
+    }
+  });
+}
