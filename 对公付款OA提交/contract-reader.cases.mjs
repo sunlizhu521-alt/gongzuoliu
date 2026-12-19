@@ -100,6 +100,28 @@ test('复读不凭文件名补号，不忽略编号冲突，不修订型号数�
   assert.equal(nameFrom(0.3, repeat('B47样品外壳')), 'B47样品外壳');
 });
 
+test('扫描表头需两次核实数量，保留原图复读一致的短品名和独立乙方全称', () => {
+  const parse = alternatives => parseContractPages([[
+    box('采购合同', 0.5, 0.05), box('采购方（甲方）', 0.1, 0.1), box('采购示例有限公司', 0.3, 0.1),
+    box('供成方（乙方）', 0.55, 0.1), box('配件示例有限公司', 0.75, 0.1),
+    box('钓料編码', 0.15, 0.2, { confidence: 0.3, alternatives: ['物料编码', '物料编码'] }),
+    header[1], header[2], box('数品', 0.55, 0.2, { confidence: 0.3, alternatives }), header[4], header[5],
+    ...row(0.3, '010', '个', '2', '15', '30'), box('示例组件', 0.3, 0.29),
+    box('电机拨片', 0.3, 0.31, { confidence: 0.3, alternatives: ['电机拨片', '电机拨片'] }),
+    ...total('30'),
+  ]]);
+  const result = parse(['数量', '数量']);
+  assert.equal(result.supplier, '配件示例有限公司');
+  assert.equal(result.rows[0].name, '示例组件电机拨片');
+  assert.equal(result.rows[0].amountCents, 3000);
+  assert.deepEqual(parse(['数量', '数品']).rows, []);
+  const parties = [box('采购合同', 0.5, 0.05), box('供应方：示例甲有限公司', 0.5, 0.1),
+    box('乙方：示例乙有限公司', 0.5, 0.3)];
+  assert.equal(parseContractPages([parties]).supplierConflict, true);
+  assert.equal(parseContractPages([parties]).supplier, undefined);
+  assert.equal(parseContractPages([[parties[0], box('开户银行：某银行股份有限公司', 0.4, 0.3)]]).supplier, undefined);
+});
+
 test('换行品名仅复原多次确认的相近中文片段，不跨行、不替换上下件或型号', () => {
   const faint = (text, y, read) => box(text, 0.3, y, { confidence: 0.3, alternatives: [read, read, read, '模糊'] });
   const result = parseContractPages([[

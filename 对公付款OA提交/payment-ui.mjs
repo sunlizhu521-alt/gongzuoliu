@@ -338,7 +338,7 @@ function showDateHint(paymentDate) {
 function fillSuggestions(draft, report) {
   const { order, contractAmount, notes, prepayment } = report.contract;
   const fullAmount = prepayment === '否' && formatCents(report.grossCents) === contractAmount && report.grossCents > 0;
-  const suggestions = { payee: report.seller || '', company: report.buyer || '', order, contractAmount, notes, prepayment,
+  const suggestions = { payee: report.payee, company: report.buyer || '', order, contractAmount, notes, prepayment,
     date: report.paymentDate.date, paymentAmount: fullAmount ? contractAmount : '' };
   for (const [name, value] of Object.entries(suggestions)) {
     const input = $(name);

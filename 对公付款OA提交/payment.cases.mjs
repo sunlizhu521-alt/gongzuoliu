@@ -133,6 +133,25 @@ const sample = {
   ],
 };
 
+test('无销方时仅用全部合同共同的乙方匹配银行，冲突和缺失不猜测', async () => {
+  const payee = async (suppliers, sellers = []) => {
+    const [group] = groupFiles([...suppliers.map((_, i) => localFile('本单/合同' + i + '.pdf')),
+      ...sellers.map((_, i) => localFile('本单/发票' + i + '.pdf'))]);
+    const report = await inspectGroup(group, file => ({ seller: sellers[file.name[2]] }),
+      file => ({ ...sample, supplier: suppliers[file.name[2]] }));
+    return report.payee;
+  };
+  const a = '样品（杭州）有限公司', b = '另一家有限公司';
+  assert.equal(await payee([a]), a);
+  assert.equal(await payee([a, a], ['']), a);
+  assert.equal(await payee([a, b]), '');
+  assert.equal(await payee([a, undefined]), '');
+  assert.equal(await payee([a], [b]), '');
+  assert.equal(await payee([a], [a, b]), '');
+  assert.equal(await payee(['样品(杭州)有限公司'], [a]), a);
+  assert.equal(await payee([undefined], [a]), a);
+});
+
 test('contract notes use unique codes, all line quantities, precise units and signed months', () => {
   const one = summarizeContracts([sample]);
   assert.equal(one.notes, '11月合同，共2个物料编码，总数量900根，总金额1800.00元。');

@@ -221,6 +221,16 @@ export async function inspectGroup(group, readInvoice, readContract, readPayable
   if (invoices.some(invoice => invoice?.seller) && !seller) warnings.push('发票销方不一致，请按收款单位分别准备。');
   if (invoices.some(invoice => invoice?.buyer) && !buyer) warnings.push('发票购方不一致，请核对业务所属公司。');
   const contracts = files.filter(entry => entry.kind === 'contract' && !entry.duplicateOf);
+  const suppliers = contracts.map(entry => entry.contract?.supplier).filter(Boolean);
+  const partyNames = new Set([...suppliers, seller].filter(Boolean).map(s => s.normalize('NFKC').replace(/\s+/gu, '')));
+  let payee = seller || '';
+  if (partyNames.size > 1 || contracts.some(entry => entry.contract?.supplierConflict)) {
+    payee = '';
+    warnings.push('供应方全称存在冲突，未自动匹配收款银行，请核对合同与发票。');
+  } else if (!invoices.some(i => i?.seller) && suppliers.length && suppliers.length === contracts.length) {
+    payee = suppliers[0];
+    warnings.push('收款单位取自合同乙方，请按发票核对全称和维度表银行信息。');
+  }
   const paymentDate = suggestPaymentDate(invoices, contracts.map(entry => entry.contract));
   const contract = summarizeContracts(contracts.map(entry => entry.contract || { rows: [] }));
   warnings.push(...contract.warnings);
@@ -228,6 +238,6 @@ export async function inspectGroup(group, readInvoice, readContract, readPayable
     warnings.push(`合同金额 ${contract.contractAmount} 元与发票价税合计 ${formatCents(total)} 元不一致，请核对附件和本次付款金额。`);
   }
   return {
-    ...group, files, grossCents: Number.isSafeInteger(total) ? total : null, seller, buyer, warnings, contract, paymentDate,
+    ...group, files, grossCents: Number.isSafeInteger(total) ? total : null, seller, buyer, payee, warnings, contract, paymentDate,
   };
 }

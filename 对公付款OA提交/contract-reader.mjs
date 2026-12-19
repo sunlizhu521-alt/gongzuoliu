@@ -122,6 +122,21 @@ function readNumbers(boxes) {
   return numbers;
 }
 
+// Restrict the fallback payee to the labelled supplier cell. Neither the
+// filename, the purchaser nor the bank details in the PDF are lookups.
+function readSuppliers(boxes) {
+  const suppliers = [];
+  const label = /^(?:(?:供[应應货]?方|卖方)(?:\(乙方\))?|供成方\(乙方\)|乙方(?:\(供应方\))?):?(.*)$/u;
+  for (const box of boxes) {
+    const match = label.exec(box.text);
+    if (!match) continue;
+    const name = match[1] || boxes.filter(b => b.x > box.x && sameLine(b, box))
+      .sort((a, b) => a.x - b.x)[0]?.text;
+    if (/^[\p{Script=Han}A-Za-z0-9()·&-]{2,80}(?:公司|工厂|制造厂|经营部|商行)$/u.test(name || '')) suppliers.push(name);
+  }
+  return suppliers;
+}
+
 function readMonths(boxes) {
   const months = [];
   for (const label of boxes.filter(b => /签(?:署|订|约)(?:日期|时间)/u.test(b.text))) {
@@ -292,6 +307,8 @@ function readTable(pages, warnings) {
 // Scans and searchable PDFs can merge adjacent headers into the same text box.
 function splitHeaders(box) {
   let text = clean(box.text);
+  if (box.confidence != null && /^[数數][^量]$/u.test(text) &&
+      box.alternatives?.filter(value => /^[数數]量$/u.test(clean(value))).length >= 2) text = '数量';
   if (box.confidence != null && /^付[数數敷]方式$/u.test(text) &&
       box.alternatives?.some(value => clean(value) === '付款方式')) text = '付款方式';
   const parts = text.split(/(?<=单价)(?=(?:含税运?)?总金)|(?<=单位)(?=数量)/u);
@@ -304,6 +321,8 @@ export function parseContractPages(pages) {
   const warnings = [];
   const boxes = normalized.flat();
   const isContract = boxes.some(b => /^(?:[采釆]购|购销|销售)合同$/u.test(b.text) || numberLabel.test(b.text));
+  const suppliers = isContract ? unique(normalized.flatMap(readSuppliers)) : [];
+  if (suppliers.length > 1) warnings.push('合同内供应方不一致，请核对收款单位。');
   const numbers = unique(normalized.flatMap(readNumbers));
   const number = numbers.length === 1 ? numbers[0] : '';
   const months = unique(normalized.flatMap(readMonths));
@@ -319,7 +338,9 @@ export function parseContractPages(pages) {
   } else if (totalCents !== null && rows.reduce((sum, row) => sum + row.amountCents, 0) !== totalCents) {
     warnings.push('合同明细与合计金额不一致，请按原件核对。');
   }
-  return { isContract, number, month, totalCents, rows, term: paymentTerm(normalized),
+  return { isContract, ...(suppliers.length === 1 ? { supplier: suppliers[0] } : {}),
+    ...(suppliers.length > 1 ? { supplierConflict: true } : {}),
+    number, month, totalCents, rows, term: paymentTerm(normalized),
     prepayment: prepaymentFlag(normalized), warnings: unique(warnings) };
 }
 

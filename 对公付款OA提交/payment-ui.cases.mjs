@@ -26,6 +26,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
       warnings: [],
     }),
     parseContract: async () => ({
+      supplier: '甲',
       isContract: true, number: 'SAMPLE20261201', month: '2026-12', totalCents: 2100, warnings: [], prepayment: '否',
       term: { days: 30, workdays: true, source: '收到发票后30个工作日内付款' },
       rows: [{ code: '001', name: '样例配件', unit: '个', quantity: '7', amountCents: 2100, price: '3.00', taxIncluded: true }],
@@ -76,6 +77,9 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.ok(await at('confirmed').isDisabled());
   await load('待处理');
   await wait('order', 'SAMPLE20261201');
+  await wait('bankAccount', primary.bankAccount);
+  assert.equal(await at('payee').inputValue(), '甲');
+  assert.equal(await at('bankName').inputValue(), primary.bankName);
   await wait('payable-number', 'AP00042/AP00050');
   await wait('prepayment', '否');
   assert.ok(await at('payable-number').evaluate(e => e.readOnly));
@@ -96,6 +100,8 @@ test('folder preview, contract edits, account choices and confirmation stay with
   const include = page.getByRole('checkbox', { name: '纳入 合同.pdf' });
   await include.uncheck();
   await wait('contractAmount', '');
+  assert.equal(await at('bankName').inputValue(), '');
+  assert.equal(await at('bankAccount').inputValue(), '');
   assert.equal(await at('date').inputValue(), '');
   await include.check();
   await wait('contractAmount', '21.00');

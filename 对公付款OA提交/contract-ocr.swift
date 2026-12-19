@@ -44,6 +44,18 @@ func readLabel(_ image: CGImage, _ rect: CGRect) -> [String] {
     }
 }
 
+// Binarising fine strokes can erase parts of a heading or short name.
+// Read the same cell twice without changing contrast, excluding other lines.
+func plainReads(_ image: CGImage, _ rect: CGRect) -> [String] {
+    let w = CGFloat(image.width), h = CGFloat(image.height)
+    let line = CGRect(x: rect.minX * w, y: (1 - rect.maxY) * h, width: rect.width * w, height: rect.height * h)
+    return [0, line.height / 4].compactMap { pad in
+        guard let crop = image.cropping(to: line.insetBy(dx: -pad, dy: -pad)),
+              let lines = try? observations(crop, languages: ["zh-Hans", "en-US"]), lines.count == 1 else { return nil }
+        return lines[0].topCandidates(1).first?.string
+    }
+}
+
 // Keep the original page for the primary read. Local contrast passes are
 // restricted to small text regions and never supply financial amounts.
 func reread(_ image: CGImage, _ rect: CGRect, levels: [UInt8], tight: Bool = false) -> [String] {
@@ -97,8 +109,13 @@ func recognize(_ image: CGImage) throws -> [Box] {
         var alternatives: [String]?
         if contractScan && rect.midY > 0.6 && text.range(of: "合同[编編]|合[编編][号码碼]|ZJ|Z[I1]MDST", options: .regularExpression) != nil {
             alternatives = readLabel(image, rect)
+        } else if contractScan && text.range(of: "^[数數][^量]$", options: .regularExpression) != nil {
+            alternatives = plainReads(image, rect)
         } else if contractScan && text.range(of: "^付.方式$|^[合含].单价$|^.料.[码碼]$", options: .regularExpression) != nil {
             alternatives = reread(image, rect, levels: [105, 165])
+            if text.contains("料") && text != "物料编码" && alternatives?.contains("物料编码") != true {
+                alternatives?.append(contentsOf: plainReads(image, rect))
+            }
         } else if contractScan, let column = name, remaining > 0, rect.midY < column.minY, rect.midY > bottom,
                   abs(rect.midX - column.midX) < 0.09, candidate.confidence < 0.8, text.count >= 2 {
             remaining -= 1
@@ -106,6 +123,11 @@ func recognize(_ image: CGImage) throws -> [Box] {
             // to exclude the baseline immediately above or below them.
             let faint = candidate.confidence < 0.5 && text.range(of: "^[一-龥]+$", options: .regularExpression) != nil
             alternatives = reread(image, rect, levels: faint ? [135, 150, 165, 180, 195] : [60, 75, 90, 105, 135], tight: faint)
+            if faint, let votes = alternatives, !votes.contains(where: { candidate in
+                votes.filter { $0 == candidate }.count >= 3
+            }), plainReads(image, rect) == [text, text] {
+                alternatives = [text, text]
+            }
         }
         return Box(text: candidate.string, x: rect.midX, y: 1 - rect.midY,
                    h: rect.height, confidence: candidate.confidence,
