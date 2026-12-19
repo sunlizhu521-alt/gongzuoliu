@@ -30,7 +30,7 @@
     .bank-header button { min-height: 32px; padding: 5px 12px; color: var(--accent); background: #eaf0fc; font-size: .85rem; }
     .bank-header button:hover:enabled { background: #dce8ff; }
     .bank-header h2 { margin: 0; }
-    #bankAccount { font-variant-numeric: tabular-nums; letter-spacing: .035em; }
+    #bankAccount, #bankCode { font-variant-numeric: tabular-nums; letter-spacing: .035em; }
     details summary { color: var(--accent); cursor: pointer; }
     details ul { padding-left: 18px; margin: 6px 0 0; }
     details :is(input, button) { margin-top: 6px; }
@@ -163,13 +163,17 @@
               <label for="bank-choice">选择本次收款账号</label>
               <select id="bank-choice"></select>
             </div>
-            <div class="field half">
+            <div class="field full">
               <label for="bankName">收款银行名称（必填）</label>
               <input id="bankName" name="bankName" placeholder="请填写开户银行及支行全称" required>
             </div>
             <div class="field half">
               <label for="bankAccount">收款账号（必填）</label>
               <input id="bankAccount" name="bankAccount" inputmode="numeric" placeholder="请核对完整账号" required spellcheck="false">
+            </div>
+            <div class="field half">
+              <label for="bankCode">收款银行行号（维度表）</label>
+              <input id="bankCode" readonly placeholder="未匹配行号，请在 OA 核对">
             </div>
             <label id="bank-review" class="confirm full" hidden>
               <input id="bank-checked" type="checkbox">

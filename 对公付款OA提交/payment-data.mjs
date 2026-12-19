@@ -124,20 +124,35 @@ export function summarizeContracts(contracts) {
 // Only source verified header numbers from this batch. Never infer an invoice
 // allocation from the amount or order of several different invoices.
 export function matchPayables(batches, invoices, payee) {
-  const docs = batches.flatMap(batch => batch || []);
-  const numbers = docs.flatMap(doc => doc.number.split('/'));
+  const docs = batches.flatMap(batch => batch || []).map(doc => ({
+    ...doc, ids: [...new Set((doc.number || '').split('/'))],
+  }));
+  const numbers = [...new Set(docs.flatMap(doc => doc.ids))];
   const display = numbers.join('/');
   const manual = reason => ({ display, reason, number: '' });
   if (!batches.length) return manual('本组未提供应付单，请在 OA 手填。');
   if (batches.some(batch => !batch?.length) || numbers.some(n => !/^AP\d+$/.test(n))) {
     return manual('应付单未全部识别，暂不回填，请核对原件。');
   }
-  if (numbers.length !== new Set(numbers).size) return manual('应付单编号重复，请核对后排除重复项。');
   const same = str => str?.normalize('NFKC').replace(/\s+/gu, '');
   if (!same(payee) || docs.some(doc => same(doc.supplier) !== same(payee))) return manual('应付单供应商和收款单位未能匹配。');
+  // A header can have several IDs sharing one total. Count identical groups once,
+  // but never guess an allocation when different groups overlap.
+  const totals = new Map();
+  let groupedCount = 0;
+  for (const { ids, grossCents } of docs) {
+    const key = ids.sort().join('/');
+    if (totals.has(key)) {
+      if (totals.get(key) !== grossCents) return manual('同一应付单号的价税合计不一致，请核对原件。');
+      continue;
+    }
+    groupedCount += ids.length;
+    totals.set(key, grossCents);
+  }
+  if (groupedCount !== numbers.length) return manual('应付单合并金额涉及部分重叠编号，无法拆分，请核对原件。');
   if (invoices.length !== 1) return manual('多张发票需逐行确认应付单归属，请按所列编号在 OA 分配。');
   const invoice = invoices[0];
-  const total = docs.reduce((sum, doc) => sum + doc.grossCents, 0);
+  const total = [...totals.values()].reduce((sum, amount) => sum + amount, 0);
   if (!invoice?.number || same(invoice.seller) !== same(payee) || !Number.isSafeInteger(total) ||
       docs.some(doc => !Number.isSafeInteger(doc.grossCents) || doc.grossCents <= 0) || total !== invoice.grossCents) {
     return manual('请核对应付单价税合计、发票金额和销方，暂不回填。');

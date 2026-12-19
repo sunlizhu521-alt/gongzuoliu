@@ -6,7 +6,7 @@ import { SaxesParser } from 'saxes';
 
 const defaultPath = join(homedir(), 'Desktop', '勿删文件', 'BI文件', '维度表', '2026年维度表', 'Dim-对公付款银行账号及账期.xlsx');
 const sheetName = 'Dim-对公付款银行账号';
-const compact = value => value.replace(/[\uff01-\uffef]+/gu, s => s.normalize('NFKC')).replace(/\s+/gu, '');
+const compact = value => value.replace(/[\uff01-\uffef]+/gu, s => s.normalize('NFKC')).replace(/[\s\u200b\ufeff]+/gu, '');
 const missing = message => ({ options: [], warnings: [message] });
 
 function parseXml(bytes, open, close, text) {
@@ -70,6 +70,9 @@ function bankSheet(bytes) {
       let text = '';
       if (!formula && type === 's' && /^\d+$/.test(raw)) text = strings[raw] ?? '';
       if (!formula && (type === 'inlineStr' || type === 'str')) text = raw;
+      // Only the routing number may be numeric. Never pad, round or recover long accounts.
+      if (!formula && (!type || type === 'n') && /^\d{12}$/.test(raw) &&
+          compact(rows[0]?.get(column) || '') === '收款银行行号') text = raw;
       row.set(column, text);
     }
     if (tag === 'row') {
@@ -127,5 +130,6 @@ export async function lookupBank(payee, path = defaultPath) {
   if (options.length > 1) warnings.push('收款单位对应多组银行信息，请选择并核对本次收款账号。');
   if (options.some(option => !option.bankName)) warnings.push('收款银行名称为空或格式异常，请核对补全。');
   if (options.some(option => !option.bankAccount)) warnings.push('收款账号缺失或无法确认完整数字，请按原始账号核对补全。');
+  if (options.some(option => !option.bankCode)) warnings.push('收款银行行号为空或不是有效的 12 位数字，请核对维度表。');
   return { options, warnings };
 }

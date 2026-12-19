@@ -53,7 +53,7 @@ function* blocks(buffer) {
 }
 
 function identifiers(rows) {
-  const numbers = [];
+  const numbers = new Set();
   const suppliers = new Set();
   for (const row of rows) {
     for (const [i, cell] of row.entries()) {
@@ -70,17 +70,17 @@ function identifiers(rows) {
       for (let j = i + 1; j < row.length && (j === i + 1 || /^AP/i.test(row[j].text)); j++) {
         for (const id of row[j].text.split(/\s*(?:[/／、,，;；]|\s+)\s*/u)) {
           if (!/^AP\d+$/.test(id)) throw new Error('应付单单据编号应为 AP 加数字。');
-          numbers.push(id);
+          numbers.add(id);
         }
       }
     }
   }
-  if (!numbers.length) throw new Error('应付单缺少单据编号。');
+  if (!numbers.size) throw new Error('应付单缺少单据编号。');
   const [supplier] = suppliers;
   if (suppliers.size !== 1 || !/\p{L}/u.test(supplier) || /^(?:AP\d+|无|暂无|未知|待定|null|N\/A)$/i.test(supplier)) {
     throw new Error('应付单供应商缺失、异常或不唯一。');
   }
-  return { number: numbers.join('/'), supplier };
+  return { number: [...numbers].join('/'), supplier };
 }
 
 function cents(text) {
@@ -92,7 +92,7 @@ function cents(text) {
 }
 
 export function readPayables(buffer) {
-  const result = [];
+  const result = new Map();
   let pending = null;
   for (const rows of blocks(buffer)) {
     const start = rows.findIndex(row => row.some(isGross));
@@ -123,10 +123,12 @@ export function readPayables(buffer) {
         continue;
       }
       if (!pending.count || pending.sum !== grossCents) throw new Error('应付单价税合计与逐行金额之和不一致。');
-      result.push({ number, supplier, grossCents });
+      // Keep conflicting copies for supplier and amount checks in matchPayables.
+      const key = JSON.stringify([number.split('/').sort(), supplier, grossCents]);
+      if (!result.has(key)) result.set(key, { number, supplier, grossCents });
       pending = null;
     }
   }
-  if (pending || !result.length) throw new Error('应付单明细或合计行缺失。');
-  return result;
+  if (pending || !result.size) throw new Error('应付单明细或合计行缺失。');
+  return [...result.values()];
 }

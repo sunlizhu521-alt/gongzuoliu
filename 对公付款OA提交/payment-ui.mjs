@@ -135,8 +135,7 @@ function matchBank({ preserve = false, debounce = false } = {}) {
       if (selected >= 0) bankChoice.value = String(selected);
     }
     if (previous && !selectedBank()) data.warnings.push('已保留当前填写的信息，请重新核对。');
-    const code = selectedBank()?.bankCode;
-    bankHint.textContent = data.warnings.join(' ') || '已按供应商全称匹配维度表。' + (code ? '银行行号 ' + code : '');
+    bankHint.textContent = data.warnings.join(' ') || '已按供应商全称匹配维度表。';
     bankHint.classList.toggle('issue', data.warnings.length > 0);
     syncControls();
   }, debounce ? 320 : 0);
@@ -176,6 +175,7 @@ function syncControls() {
   groups.disabled = locked || drafts.length === 0;
   details.disabled = frozen || !active?.report;
   const awaitingChoice = bankOptions.length > 1 && !bankChoice.value;
+  $('bankCode').value = selectedBank()?.bankCode ?? '';
   $('bankName').disabled = $('bankAccount').disabled = lookingUp || awaitingChoice;
   const manualBank = !lookingUp && !awaitingChoice && $('payee').value.trim() && !selectedBank();
   $('bank-review').hidden = !manualBank;
@@ -446,7 +446,7 @@ bankChoice.addEventListener('change', () => {
   setBank(active.chosenBank);
   const bank = selectedBank();
   bankHint.classList.toggle('issue', !bank);
-  bankHint.textContent = bank ? '已选定本次收款账号。' + (bank.bankCode ? '银行行号 ' + bank.bankCode : '')
+  bankHint.textContent = bank ? '已选定本次收款账号。'
     : active.chosenBank ? '请按原件补全银行名称和账号。' : '请选择本次收款账号。';
   syncControls();
 });

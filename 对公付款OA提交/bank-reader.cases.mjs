@@ -47,6 +47,21 @@ test('looks up by normalized full name, keeps account text, deduplicates equival
   assert.match(result.warnings.join(''), /多组/);
 });
 
+test('只接受行号列的完整 12 位数字，不补零、不取公式缓存、不恢复数字账号', async t => {
+  const { read, set } = await fixture(t);
+  for (const [xml, expected] of [
+    ['t="n"><v>123456789012</v>', '123456789012'], ['><v>123456789012</v>', '123456789012'],
+    ['t="n"><v>12345678901</v>', ''], ['t="n"><v>1.23456789012E11</v>', ''],
+    ['t="n"><v>000000000000</v>', ''], ['t="n"><f>A1</f><v>123456789012</v>', ''],
+  ]) {
+    await set([headers, [null, branch, good[2], { xml }, { xml }]]);
+    const result = await read();
+    assert.equal(result.options[0].bankCode, expected);
+    assert.equal(result.options[0].bankAccount, '');
+    assert.equal(result.warnings.some(w => w.includes('行号')), !expected);
+  }
+});
+
 test('leaves missing fields blank and does not guess malformed or rounded identifiers', async t => {
   const { read, set } = await fixture(t);
   await set([headers, [good[0], null, good[2], '123', account]]);

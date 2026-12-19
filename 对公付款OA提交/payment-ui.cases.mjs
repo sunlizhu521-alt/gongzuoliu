@@ -80,6 +80,8 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await wait('bankAccount', primary.bankAccount);
   assert.equal(await at('payee').inputValue(), '甲');
   assert.equal(await at('bankName').inputValue(), primary.bankName);
+  assert.equal(await at('bankCode').inputValue(), primary.bankCode);
+  assert.ok(await at('bankCode').evaluate(e => e.readOnly));
   await wait('payable-number', 'AP00042/AP00050');
   await wait('prepayment', '否');
   assert.ok(await at('payable-number').evaluate(e => e.readOnly));
@@ -102,6 +104,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   await wait('contractAmount', '');
   assert.equal(await at('bankName').inputValue(), '');
   assert.equal(await at('bankAccount').inputValue(), '');
+  assert.equal(await at('bankCode').inputValue(), '');
   assert.equal(await at('date').inputValue(), '');
   await include.check();
   await wait('contractAmount', '21.00');
@@ -132,6 +135,7 @@ test('folder preview, contract edits, account choices and confirmation stay with
   assert.equal(await at('bankName').inputValue(), '');
   await at('bank-choice').selectOption('1');
   assert.equal(await at('bankAccount').inputValue(), other.bankAccount);
+  assert.equal(await at('bankCode').inputValue(), other.bankCode);
   await at('confirmed').check();
   assert.equal(await page.getByRole('checkbox', { name: /仅勾选票夹已有发票/ }).count(), 0);
   await at('run').click();

@@ -72,6 +72,26 @@ test('应付单按文件自然顺序、工作表和表头顺序连接，单据�
   assert.equal(matchPayables(docs, [invoice], '其它单位').number, '');
 });
 
+test('重复应付单只计一次，共用总额的编号组按首次出现顺序去重，冲突和部分重叠不回填', () => {
+  const seller = '示例供应商';
+  const invoice = { number: '12345678901234567890', seller, grossCents: 92000 };
+  const doc = { number: 'AP00003', supplier: seller, grossCents: 92000 };
+  const match = (docs, inv = invoice) => matchPayables(docs, [inv], seller);
+  assert.equal(match([[doc, doc], [doc]]).number, 'AP00003');
+  assert.equal(match([[doc], [doc]], { ...invoice, grossCents: 184000 }).number, '');
+  const grouped = { ...doc, number: 'AP03/AP01/AP03', grossCents: 200 };
+  const copies = [[grouped, doc], [doc, { ...grouped, number: 'AP01/AP03' }]];
+  const combined = { ...invoice, grossCents: 92200 };
+  assert.equal(match(copies, combined).number, 'AP03/AP01/AP00003');
+  assert.equal(matchPayables(copies, [invoice, invoice], seller).display, 'AP03/AP01/AP00003');
+  for (const [change, reason] of [[{ grossCents: 0 }, /不一致/], [{ grossCents: 91000 }, /不一致/],
+      [{ supplier: '其他厂' }, /供应商/], [{ number: 'AP00003/AP123' }, /重叠/]]) {
+    const result = match([[doc], [{ ...doc, ...change }]]);
+    assert.equal(result.number, '');
+    assert.match(result.reason, reason);
+  }
+});
+
 test('过滤已提交资料后再分组，同个供应商目录里的新合同保留', () => {
   const old = ['已提交OA/甲/合同.pdf', '11月/已提交 ＯＡ/乙/发票.pdf',
     '11月/甲/已提交/合同.pdf', 'OA已提交/甲/对账单.xls', '11月/已提交oa-归档/应付单.xls'];

@@ -158,14 +158,27 @@ async function queryLookup(dialog, value, detail = false) {
   else await input.press('Enter', { timeout: CONTROL_TIMEOUT });
 }
 
+// OA may wrap long names, show an ellipsis with a full title, or group digits.
+const compactBank = value => value.normalize('NFKC').replace(/[\s\u200b\ufeff]+/gu, '');
+function bankCell(scope, value) {
+  const escaped = [...compactBank(value)].map(ch => {
+    if (/\d/.test(ch)) return '[' + ch + String.fromCharCode(ch.charCodeAt(0) + 0xfee0) + ']';
+    if (ch === '(' || ch === ')') return ch === '(' ? '[(（]' : '[)）]';
+    return ch.replace(/[.*+?^${}|[\]\\]/g, '\\$&');
+  });
+  const gap = '[\\s\\u200b\\ufeff]*';
+  const full = new RegExp('^' + gap + escaped.join(gap) + gap + '$');
+  return visible(scope.getByText(full).or(scope.getByTitle(full)));
+}
+
 async function bankOption(dialog, name, code) {
   const controls = { timeout: CONTROL_TIMEOUT };
   const boxes = visible(dialog.getByRole('textbox').or(dialog.getByRole('searchbox')));
   const advanced = visible(dialog.getByText(/^\s*高\s*级\s*搜\s*索\s*$/));
   const submit = visible(dialog.getByRole('button', { name: /^\s*(?:搜\s*索|查\s*询)\s*$/ }));
   const rows = visible(dialog.getByRole('row'));
-  const names = rows.filter({ has: dialog.page().getByText(name, { exact: true }) });
-  const matches = code ? names.filter({ has: dialog.page().getByText(code, { exact: true }) }) : names;
+  const names = rows.filter({ has: bankCell(dialog.page(), name) });
+  const matches = code ? names.filter({ has: bankCell(dialog.page(), code) }) : names;
   const waitForMatch = async timeout => {
     const found = await matches.first().waitFor({ state: 'visible', timeout }).then(() => true, () => false);
     if (!found) return false;
@@ -177,9 +190,15 @@ async function bankOption(dialog, name, code) {
   // OA renders the dialog frame before mounting its search controls.
   await boxes.or(advanced).or(matches).first().waitFor({ state: 'visible', timeout: 10000 })
     .catch(() => { throw new Error('银行查询窗口未加载出查询条件'); });
-  const option = visible(matches.getByText(name, { exact: true }));
+  const target = async () => {
+    const named = bankCell(matches, name);
+    const links = matches.locator('a, .wea-url, [role="link"]');
+    if (await named.and(links).count() === 1) return named.and(links);
+    if (code && await bankCell(matches, code).and(links).count() === 1) return bankCell(matches, code).and(links);
+    return named.first();
+  };
   const quick = await boxes.count() === 1 ? boxes.first() :
-    visible(dialog.getByPlaceholder(/银行名称|关键字|关键词|快速搜索/));
+    visible(dialog.getByPlaceholder(/银行名称|关键字|关键词|快速搜索|搜索内容/));
   if (code && await advanced.count() === 1) {
     const label = visible(dialog.getByText(/^(?:收款)?(?:银行)?(?:联行号|行号)\s*[:：]?$/)
       .and(dialog.locator(':not(thead, thead *)')));
@@ -191,17 +210,23 @@ async function bankOption(dialog, name, code) {
       await line.fill(code, controls);
       if (await submit.count() === 1) await submit.click(controls);
       else await line.press('Enter', controls);
-      if (await waitForMatch(6500)) return option;
+      if (await waitForMatch(4500)) return target();
       if (await line.isVisible()) await line.fill('', controls);
     }
   }
+  let sawName = false;
   if (await quick.count() === 1) {
-    await quick.fill(name, controls);
-    await quick.press('Enter', controls);
-    if (await submit.count() === 1 && !await matches.count()) await submit.click(controls);
-  }
-  if (await waitForMatch(10000)) return option;
-  if (await names.count()) throw new Error('找到同名银行，但未匹配到维度表行号');
+    const byCode = code && /行号/.test(await quick.getAttribute('placeholder') ?? '');
+    const searches = !code ? [name] : byCode ? [code, name] : [name, code];
+    for (const value of searches) {
+      await quick.fill(value, controls);
+      await quick.press('Enter', controls);
+      if (await submit.count() === 1 && !await matches.count()) await submit.click(controls);
+      if (await waitForMatch(4500)) return target();
+      sawName ||= Boolean(await names.count());
+    }
+  } else if (await waitForMatch(5000)) return target();
+  if (sawName || await names.count()) throw new Error('找到同名银行，但未匹配到维度表行号');
   throw new Error('未查到收款银行全名，请核对 OA 银行查询结果');
 }
 
@@ -219,13 +244,29 @@ async function detailOption(dialog, value) {
   return option;
 }
 
+const bankSelection = '.ant-select-selection__choice__content, .ant-select-selection-item, .ant-select-selection-selected-value';
+
+async function bankNames(scope) {
+  return visible(scope.locator(bankSelection)).evaluateAll(nodes => nodes.map(node => {
+    const text = node.innerText.trim();
+    return /…|\.\.\.$/.test(text) ? node.title || text : text;
+  }).filter(Boolean));
+}
+
 async function chooseLookup(page, field, dialogName, value, bankCode = '') {
   const scope = page.locator(`[data-fieldmark="${field}"]`);
+  const bank = field === 'field10980';
   const selection = () => visible(scope.locator('.ant-select-selection__choice__content'))
     .allTextContents().then(values => values.map(text => text.trim()).filter(Boolean));
-  const current = await selection();
-  if (current.length === 1 && current[0] === value) return;
-  if (current.length) throw new Error('已有其他内容，原值已保留');
+  const current = bank ? await bankNames(scope) : await selection();
+  if (current.length) {
+    const same = bank ? compactBank(current[0]) === compactBank(value) : current[0] === value;
+    if (current.length !== 1 || !same) throw new Error('已有其他内容，原值已保留');
+    if (!bank || !bankCode) return;
+    // A preselected bank may not have triggered OA's readonly routing-number linkage.
+    const { codes, input } = await bankLine(page);
+    if (codes.length || (await input.count() === 1 && await input.isEditable())) return;
+  }
 
   const button = await requireOne(visible(scope.getByRole('button')), '未找到查询入口，请在 OA 选择');
   await button.click({ timeout: CONTROL_TIMEOUT });
@@ -236,7 +277,7 @@ async function chooseLookup(page, field, dialogName, value, bankCode = '') {
     if (field.includes('_')) {
       await queryLookup(dialog, value, true);
       options = await detailOption(dialog, value);
-    } else if (field === 'field10980') {
+    } else if (bank) {
       options = await bankOption(dialog, value, bankCode);
     } else if (!await options.count() && await visible(dialog.getByRole('textbox')).count() === 1) {
       await queryLookup(dialog, value);
@@ -254,32 +295,83 @@ async function chooseLookup(page, field, dialogName, value, bankCode = '') {
       await dialog.waitFor({ state: 'hidden', timeout: CONTROL_TIMEOUT });
     }
   }
+  if (bank) return; // Bank selection and its linked code can arrive after the dialog closes.
   const chosen = await selection();
   if (chosen.length !== 1 || chosen[0] !== value) throw new Error('请核对 OA 已选项目');
 }
 
-async function fillBank(page, origin, { bankName, bankAccount, bankCode, payee }) {
-  const account = 'input#field6746:not([type=hidden])';
-  const input = await requireOne(visible(page.locator(account)), '请在 OA 核对收款账号控件。');
-  const existing = (await input.inputValue({ timeout: CONTROL_TIMEOUT })).replace(/\s/g, '');
-  if (existing && existing !== bankAccount) throw new Error('收款账号已有其他内容，原值已保留。');
-  await chooseLookup(page, 'field10980', /银行|开户行|联行|支行/, bankName, bankCode);
-  const verifyBank = async () => {
+const accountSelector = 'input#field6746:not([type=hidden])';
+
+async function bankLine(page) {
+  let line = page.locator('[data-fieldmark="field10971"]');
+  if (!await line.count()) line = page.locator('#field10971:not([type=hidden])');
+  if (!await line.count()) {
+    line = page.locator('td').filter({ hasText: /^\s*(?:收款银行行号|开户行行号|收款银行联行号)\s*[:：]?\s*$/ })
+      .locator('xpath=following-sibling::td[1]');
+  }
+  const input = visible(line.locator('input:not([type=hidden]), textarea').or(line.and(page.locator('input, textarea'))));
+  const values = await visible(line).evaluateAll(nodes => nodes.map(node => node.innerText || ''));
+  values.push(...await input.evaluateAll(nodes => nodes.map(node => node.value)));
+  const codes = values.map(compactBank).filter(value => /[0-9]/.test(value));
+  return { input, codes };
+}
+
+async function checkBank(page, origin, fields, { fill = false } = {}) {
+  const { bankName, bankCode, bankAccount, payee } = fields;
+  const bank = page.locator('[data-fieldmark="field10980"]');
+  const account = visible(page.locator(accountSelector));
+  const started = Date.now();
+  let wroteCode = false;
+  let wroteAccount = false;
+  let readySince = 0;
+  let missing = '';
+  do {
     await assertNewForm(page, origin);
-    const names = await visible(page.locator('[data-fieldmark="field10980"] .ant-select-selection__choice__content')).allTextContents();
-    if (names.length !== 1 || names[0].trim() !== bankName ||
-      (await page.locator('input#field6744').inputValue({ timeout: CONTROL_TIMEOUT })).trim() !== payee) {
-      throw new Error('请核对 OA 收款银行名称和收款单位。');
+    if ((await page.locator('input#field6744').inputValue({ timeout: CONTROL_TIMEOUT })).trim() !== payee) {
+      throw new Error('OA 收款单位已变更，请核对。');
     }
-    const line = page.locator('[data-fieldmark="field10971"]');
-    const codes = await line.evaluateAll(cells => cells.flatMap(cell =>
-      [cell.innerText, ...Array.from(cell.querySelectorAll('input:not([type=hidden])'), el => el.value)]
-        .map(value => value.trim()).filter(value => /^\d+$/.test(value))));
-    if (bankCode && codes.some(code => code !== bankCode)) throw new Error('OA 银行行号与维度表不一致。');
-  };
-  await verifyBank();
-  await fillText(page, account, bankAccount, 'bankAccount');
-  await verifyBank();
+    const names = await bankNames(bank);
+    if (names.length && (names.length !== 1 || compactBank(names[0]) !== compactBank(bankName))) {
+      throw new Error('OA 收款银行名称与所选银行不一致。');
+    }
+    const { input, codes } = await bankLine(page);
+    if (bankCode && codes.some(code => code !== bankCode)) throw new Error('OA 收款银行行号与维度表不一致。');
+    const current = compactBank(await account.inputValue({ timeout: CONTROL_TIMEOUT }));
+    if (current && current !== bankAccount) throw new Error('收款账号已有其他内容，原值已保留。');
+    missing = !names.length ? '收款银行名称' : bankCode && !codes.length ? '收款银行行号' : !current ? '收款账号' : '';
+    if (!missing) {
+      // A blur can trigger another OA render that clears an apparently completed field.
+      if (!fill || (readySince && Date.now() - readySince >= 300)) return;
+      readySince ||= Date.now();
+    } else {
+      readySince = 0;
+      if (fill && names.length && !current && !wroteAccount) {
+        await fillText(page, accountSelector, bankAccount, 'bankAccount');
+        wroteAccount = true;
+      } else if (fill && names.length && bankCode && !codes.length && !wroteCode && Date.now() - started >= 500 &&
+          await input.count() === 1 && await input.isEditable({ timeout: CONTROL_TIMEOUT })) {
+        // Never alter hidden fields, existing values or readonly OA linkage.
+        if (!(await input.inputValue({ timeout: CONTROL_TIMEOUT })).trim()) {
+          await input.fill(bankCode, { timeout: CONTROL_TIMEOUT });
+          await input.blur({ timeout: CONTROL_TIMEOUT });
+          wroteCode = true;
+        }
+      }
+    }
+    await page.waitForTimeout(100);
+  } while (Date.now() - started < CONTROL_TIMEOUT);
+  throw new Error('OA ' + (missing || '银行信息') + '未稳定回填，请核对。');
+}
+
+async function fillBank(page, origin, fields) {
+  const input = await requireOne(visible(page.locator(accountSelector)), '请在 OA 核对收款账号控件。');
+  const existing = compactBank(await input.inputValue({ timeout: CONTROL_TIMEOUT }));
+  if (existing && existing !== fields.bankAccount) throw new Error('收款账号已有其他内容，原值已保留。');
+  if (fields.bankCode && (await bankLine(page)).codes.some(code => code !== fields.bankCode)) {
+    throw new Error('OA 收款银行行号已有其他内容，原值已保留。');
+  }
+  await chooseLookup(page, 'field10980', /银行|开户行|联行|支行/, fields.bankName, fields.bankCode);
+  await checkBank(page, origin, fields, { fill: true });
 }
 
 function canonicalDate(value) {
@@ -369,7 +461,7 @@ async function fillFields(page, origin, fields, hasInvoices, progress) {
     } else manual.push('汇率：先核对币种再填写');
   }
   if (fields.bankName || fields.bankAccount) {
-    progress('正在填写并回读收款银行和账号。');
+    progress('正在填写并回读收款银行名称、收款账号和收款银行行号。');
     if (!filled.includes('收款单位') || !fields.bankName || !fields.bankAccount) {
       throw new Error('未确认收款单位或银行信息，已暂停上传。请在 OA 核对。');
     }
@@ -377,8 +469,16 @@ async function fillFields(page, origin, fields, hasInvoices, progress) {
       await assertNewForm(page, origin);
       await fillBank(page, origin, fields);
       filled.push('收款银行名称', '收款账号');
+      if (fields.bankCode) {
+        filled.push('收款银行行号');
+        progress('收款银行名称、收款账号和收款银行行号已回读核对。');
+      } else {
+        manual.push('维度表未提供有效行号，请核对收款银行行号');
+        progress('收款银行名称和账号已核对，维度表缺少有效行号，请在 OA 核对。');
+      }
     } catch (error) {
       const reason = error.message.split('\n')[0];
+      progress(reason.includes('行号') ? '收款银行行号未核验，已暂停上传，请核对 OA 和维度表。' : '收款银行或账号未核验，已暂停上传。');
       throw new Error(`银行信息未核验，已暂停上传。${reason.length < 35 ? reason : '请在 OA 核对收款银行和账号。'}`);
     }
   }
@@ -661,6 +761,7 @@ export async function preparePayment(context, { oaUrl, fields, invoices, invoice
     await fillDetails(page, url.origin, fields, expected, payable, filled, manual, findExpense);
   }
   await assertNewForm(page, url.origin);
+  if (filled.includes('收款银行名称')) await checkBank(page, url.origin, fields);
   manual.push('核对收款信息、分摊金额和附件');
   // Return to the first visible column without touching any OA action button.
   await page.locator('.wf-req-form-scroll, .excelDetailContent').evaluateAll(nodes =>

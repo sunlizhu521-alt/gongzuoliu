@@ -145,7 +145,8 @@ function expenseControls(manualNumber, oldBrand) {
       </section></div>`).join('')}`;
 }
 
-function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], slowBank = false, quickOnly = false, priorAccount = '', priorRate = '', incorrectDetail = false } = {}) {
+function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl = trustedScanner, type = '', paid = '', attachment = '', companyOptions = ['示例业务公司'], currency = '', prepayment = '', paymentDate = '', bankOptions = [['示例银行支行', '012345678901']], slowBank = false, quickOnly = false, priorAccount = '', priorRate = '', incorrectDetail = false,
+  bankMode = 'linked', shortName = false, codeOnly = false } = {}) {
   return `<!doctype html><meta charset="utf-8"><title>创建 - ${title}</title>
     <button type="button" role="tab">流程图</button><button type="button" role="tab" id="form">流程表单</button>
     <div class="wf-req-form-content" style="display:none">
@@ -155,15 +156,15 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
       <input id="field6735"><input id="field6744"><textarea id="field6747"></textarea>
       <input id="field6739" value="${paid}"><input id="field6738" value="${priorRate}">
       <input id="field6746" value="${priorAccount}">
-      <div data-fieldmark="field10971"></div>
+      <div data-fieldmark="field10971">${bankMode === 'editable' ? '<input id="field10971">' : ''}</div>
       <div data-fieldmark="field10980">
-        <span class="ant-select-selection__choice__content"></span><button class="lookup-open">浏览</button>
+        <span class="ant-select-selection__choice__content">${bankMode === 'preselected' ? bankOptions[0][0] : ''}</span><button class="lookup-open">浏览</button>
         <section role="dialog" aria-label="示例－收款银行名称" hidden>
           <input type="text" id="search" placeholder="搜索银行名称" ${slowBank ? 'hidden' : ''}>
           ${existing ? '<button class="advanced">高级搜索</button><div hidden><span>联行号：</span><input id="code"></div>' : ''}
           <button class="query" ${existing ? 'hidden' : ''}>查询</button>
           <table hidden><thead><tr><th>银行名称</th><th>联行号</th></tr></thead><tbody>${bankOptions.map(([name, code]) =>
-            `<tr><td class="wea-url">${name}</td><td>${code}</td></tr>`).join('')}</tbody></table>
+            `<tr><td class="wea-url" title="${name}">${shortName ? name.slice(0, 2) + '…' : name}</td><td>${code}</td></tr>`).join('')}</tbody></table>
           <button type="button" class="cancel">取消</button>
         </section>
       </div>
@@ -201,8 +202,21 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
         button.onclick = () => { dialog.hidden = false; };
         dialog.querySelector('.cancel').onclick = () => { dialog.hidden = true; };
         for (const option of dialog.querySelectorAll('.wea-url')) option.onclick = () => {
-          lookup.querySelector('.ant-select-selection__choice__content').textContent = option.textContent;
           dialog.hidden = true;
+          const selected = lookup.querySelector('.ant-select-selection__choice__content');
+          if (lookup.dataset.fieldmark !== 'field10980') { selected.textContent = option.textContent; return; }
+          const line = document.querySelector('[data-fieldmark="field10971"]');
+          const mode = ${JSON.stringify(bankMode)};
+          const link = () => {
+            selected.textContent = option.title;
+            if (mode === 'blank' || mode === 'editable') return;
+            line.textContent = mode === 'conflict' ? '111111111111' : option.nextElementSibling.textContent;
+          };
+          if (mode === 'delayed') setTimeout(link, 350);
+          else link();
+          if (mode === 'cleared') document.querySelector('#field6746').onblur = () => {
+            setTimeout(() => { line.textContent = ''; }, 80);
+          };
         };
       }
       if (${existing}) {
@@ -223,17 +237,24 @@ function request({ existing = false, priorAP = '', priorBrand = '', scannerUrl =
         });
       }
       document.querySelector('.query').onclick = () => {
-        if (${quickOnly}) return;
-        if (${existing} ? document.querySelector('#code').value === '012345678901' : document.querySelector('#search').value === '示例银行支行') {
+        if (${quickOnly || codeOnly}) return;
+        if (${existing} ? document.querySelector('#code').value === ${JSON.stringify(bankOptions[0][1])} : document.querySelector('#search').value === ${JSON.stringify(bankOptions[0][0])}) {
           document.querySelector('[role=dialog] table').hidden = false;
         }
       };
       if (${slowBank}) document.querySelector('[data-fieldmark="field10980"] button').addEventListener('click', () => {
         setTimeout(() => { document.querySelector('#search').hidden = false; }, 350);
       });
-      if (${quickOnly}) document.querySelector('#search').onkeydown = event => {
-        if (event.key === 'Enter' && event.target.value === '示例银行支行') {
-          document.querySelector('[role=dialog] table').hidden = false;
+      if (${quickOnly || codeOnly}) document.querySelector('#search').onkeydown = event => {
+        if (event.key !== 'Enter') return;
+        const table = document.querySelector('[role=dialog] table');
+        if (${codeOnly} && event.target.value === ${JSON.stringify(bankOptions[0][0])}) {
+          table.querySelector('tbody tr td:last-child').textContent = '999999999999';
+          table.hidden = false;
+        }
+        if (event.target.value === ${JSON.stringify(bankOptions[0][codeOnly ? 1 : 0])}) {
+          table.querySelector('tbody tr td:last-child').textContent = ${JSON.stringify(bankOptions[0][1])};
+          table.hidden = false;
         }
       };
       window.onmessage = event => {
@@ -380,7 +401,8 @@ test('fills verified controls, uploads ordinary attachments, and verifies only t
   assert.ok(statuses.every((s, i) => s.filesMayHaveBeenSent === (i >= firstUpload)));
   const steps = statuses.map(s => s.message).join(' ');
   assert.match(steps, /回读收款银行.*普通附件 4\/4.*识别和查验.*识别窗口.*确认引用.*分摊金额/);
-  assert.doesNotMatch(steps, /\.pdf|000123456|111111111111/);
+  assert.match(steps, /收款银行行号已回读核对.*普通附件 1\/4/);
+  assert.doesNotMatch(steps, /\.pdf|000123456|111111111111|012345678901/);
   assert.deepEqual(result.attachmentNames, ['合同.pdf', '入库单.pdf', '发票1.pdf', '发票2.pdf']);
   assert.equal(result.scanStarted, true);
 });
@@ -476,7 +498,7 @@ test('stops at a conflicting ordinary attachment and keeps the original', async 
   const form = context.pages().find(page => page.url().includes('static4form/'));
   assert.equal(await form.locator('.wea-upload-list').textContent(), '合同.pdf');
   assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
-  assert.deepEqual(transferFlags, [false, false, false]);
+  assert.deepEqual(transferFlags, [false, false, false, false]);
 });
 
 test('rejects a foreign scanner and leaves invoice files untouched', async t => {
@@ -490,7 +512,7 @@ test('rejects a foreign scanner and leaves invoice files untouched', async t => 
   const frame = form.frames().find(frame => frame.url().endsWith('/corpInvoice/'));
   assert.deepEqual(await frame.evaluate(() => window.scans), []);
   assert.equal(await frame.locator('input[type=file]').evaluate(input => input.files.length), 0);
-  assert.deepEqual(transferFlags, [false, false, false, false]);
+  assert.deepEqual(transferFlags, [false, false, false, false, false]);
 });
 
 test('searches exact bank names, differentiates bank codes, preserves other rates', async t => {
@@ -515,6 +537,41 @@ for (const mode of [{ slowBank: true }, { existing: true, quickOnly: true }]) {
     assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
   });
 }
+
+for (const bankMode of ['blank', 'conflict', 'cleared']) {
+  test('银行行号空白、冲突或联动清空时不上传 ' + bankMode, async t => {
+    const context = await scenario(t, { bankMode });
+    await assert.rejects(preparePayment(context, {
+      oaUrl, fields, invoices: [], attachments: [file('合同.pdf')],
+    }), /银行信息未核验.*行号/);
+    const form = context.pages().find(p => p.url().includes('static4form/'));
+    assert.deepEqual(await form.evaluate(() => window.actionCounts), { save: 0, submit: 0, upload: 0 });
+  });
+}
+
+for (const bankMode of ['editable', 'delayed', 'preselected']) {
+  test('银行行号可编辑或延迟带出，精确核对三项 ' + bankMode, async t => {
+    const context = await scenario(t, { bankMode, shortName: true, codeOnly: bankMode === 'editable' });
+    const result = await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [] });
+    const form = context.pages().find(p => p.url().includes('static4form/'));
+    assert.ok(result.filled.includes('收款银行行号'));
+    assert.equal(await form.locator('#field6746').inputValue(), fields.bankAccount);
+    assert.equal(await form.locator('[data-fieldmark=field10971]').evaluate(e => e.querySelector('input')?.value ?? e.textContent), fields.bankCode);
+  });
+}
+
+test('银行行号分组显示和全角数字与原始维度表逐位一致', async t => {
+  const context = await scenario(t, { bankOptions: [[fields.bankName, '０１２３ ４５６７ ８９０１']] });
+  const result = await preparePayment(context, { oaUrl, fields, invoices: [], attachments: [] });
+  assert.ok(result.filled.includes('收款银行行号'));
+});
+
+test('无维度表行号时单列人工核对项', async t => {
+  const context = await scenario(t);
+  const result = await preparePayment(context, { oaUrl, fields: { ...fields, bankCode: '' }, invoices: [], attachments: [] });
+  assert.ok(!result.filled.includes('收款银行行号'));
+  assert.ok(result.manual.some(m => m.includes('行号')));
+});
 
 for (const codes of [['999999999999'], [fields.bankCode, fields.bankCode]]) {
   test('同名银行行号不对或重复时不填账号、不上传 ' + codes.length, async t => {

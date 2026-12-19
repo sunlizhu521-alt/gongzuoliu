@@ -49,7 +49,18 @@ test('同一张表多份应付单和多张工作表均按原顺序独立核算',
 test('同一表头共用金额时保留多编号，兼容分隔符、并列列值和重复标签', () => {
   const rows = page('AP00003 / AP001 ／ AP02');
   rows[1].push('AP003', '单据编号:', 'AP004', 'AP004', '源单编号:', 'AP999');
-  assert.deepEqual(parse(rows), [{ ...expected, number: 'AP00003/AP001/AP02/AP003/AP004/AP004' }]);
+  assert.deepEqual(parse(rows), [{ ...expected, number: 'AP00003/AP001/AP02/AP003/AP004' }]);
+});
+
+test('同文件重复套打逐份校验，只去掉相同编号、供应商、金额的副本', () => {
+  const changed = page();
+  changed[4][6] = 1;
+  changed[7][6] = 1.2;
+  assert.deepEqual(readPayables(workbook([[...page(), ...page()], page(), changed, page('AP00003', '其他公司')])), [
+    expected, { ...expected, grossCents: 120 }, { ...expected, supplier: '其他公司' },
+  ]);
+  changed[7][6] = '1200.30';
+  assert.throws(() => readPayables(workbook([page(), changed])), /之和不一致/);
 });
 
 test('横向并排的应付单各自匹配编号、供应商和价税合计', () => {
