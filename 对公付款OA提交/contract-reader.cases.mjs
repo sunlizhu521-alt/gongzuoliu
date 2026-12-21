@@ -23,13 +23,55 @@ test('同一合同跨页，签署日期优先，不把换行名称、SKU 或交�
     [box('签署日期：2024年3月1日', 0.3, 0.8)],
   ]);
   assert.deepEqual(result, {
-    isContract: true, number, month: '2024-03', totalCents: 120438,
+    isContract: true, bankAccount: '', bankAccountIssue: '', number, month: '2024-03', totalCents: 120438,
     rows: [
       { code: '00002', unit: '件', quantity: '3.5', amountCents: 438, name: '示例商品', price: '1.25', taxIncluded: true },
       { code: '/', unit: '套', quantity: '2', amountCents: 120000, name: '', price: '600', taxIncluded: true },
     ],
     term: null, prepayment: '', warnings: [],
   });
+});
+
+test('仅取乙方收款区账号，兼容分栏、全角和空格，保留前导零', () => {
+  const result = parseContractPages([[
+    box('采购合同', 0.5, 0.1), box('甲方银行信息', 0.1, 0.2), box('账号：987654321000', 0.4, 0.22),
+    box('开户名：示例公司', 0.4, 0.5), box('乙方收款信息', 0.1, 0.52),
+    box('开户行：', 0.25, 0.52), box('示例支行', 0.45, 0.52),
+    box('账号：', 0.25, 0.54), box('００１２ 3456', 0.37, 0.542), box('7890 1234 567', 0.54, 0.54),
+    box('银行行号：123456789012', 0.5, 0.56), box('甲方开户信息', 0.4, 0.58), box('账号：012345678', 0.4, 0.6),
+  ], [box('乙方收款帐号：0012345678901234567', 0.4, 0.2)]]);
+  assert.equal(result.bankAccount, '0012345678901234567');
+  assert.equal(result.bankAccountIssue, '');
+  assert.equal(result.supplier, undefined);
+  for (const label of ['户号', '开户账号', '银行帐号', '收款账号']) {
+    const contract = parseContractPages([[box('采购合同', 0.5, 0.1),
+      box('乙方收款信息', 0.1, 0.3), box(label + '：0012345678', 0.4, 0.3)]]);
+    assert.equal(contract.bankAccount, '0012345678');
+  }
+});
+
+test('乙方账号不跨页、不猜测其他数字，不对错字或冲突账号取舍', () => {
+  const title = box('采购合同', 0.5, 0.1);
+  const section = box('乙方收款信息', 0.1, 0.4);
+  const account = box('账号：123456789012', 0.4, 0.43);
+  for (const pages of [
+    [[title, account]], [[section, account]], [[title, section], [account]],
+    [[title, section, box('合同条款', 0.3, 0.42), account]],
+    [[title, section, box('联系电话：13900000000', 0.4, 0.42), box('收款银行行号：123456789012', 0.4, 0.45)]],
+  ]) {
+    const result = parseContractPages(pages);
+    assert.equal(result.bankAccount, '');
+    assert.equal(result.bankAccountIssue, '');
+  }
+  const conflict = parseContractPages([[title, section, account], [box('乙方银行账号：123456789013', 0.4, 0.2)]]);
+  assert.equal(conflict.bankAccount, '');
+  assert.match(conflict.bankAccountIssue, /冲突/);
+  for (const raw of ['', '0000000000', '1234', '0012O12345', '001②012345', '12***3456', '1234567890/1234567891']) {
+    const result = parseContractPages([[title, section, box('账号：' + raw, 0.4, 0.42,
+      { confidence: 0.5, alternatives: ['账号：0012012345'] })]]);
+    assert.equal(result.bankAccount, '');
+    assert.match(result.bankAccountIssue, /核对/);
+  }
 });
 
 test('扫描件复读编号，兼容上下分开的表头、空编码与人民币小写', () => {

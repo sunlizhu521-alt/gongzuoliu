@@ -12,7 +12,7 @@ import { validateExistingInvoices } from './invoice-picker.mjs';
 import { readContract } from './contract-reader.mjs';
 import { lookupBank } from './bank-reader.mjs';
 import { readPayables } from './ap-reader.mjs';
-import { INVOICE_EXTENSION, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES, matchPayables } from './payment-data.mjs';
+import { INVOICE_EXTENSION, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES, matchPayables, reconcileBank } from './payment-data.mjs';
 import { preparePayment } from './payment-oa.mjs';
 
 const configFile = fileURLToPath(new URL('./local/settings.json', import.meta.url));
@@ -32,7 +32,7 @@ function oaOrigin(input) {
   return '';
 }
 
-async function validateFields(form, findBank) {
+function validateFields(form) {
   const raw = form.get('fields');
   if (typeof raw !== 'string' || raw.length > 12_000) throw new Error('申请信息格式无效。');
   const data = JSON.parse(raw);
@@ -54,20 +54,6 @@ async function validateFields(form, findBank) {
   if (!/^\d+$/.test(fields.bankAccount) || /^0+$/.test(fields.bankAccount)) {
     throw new Error('请核对完整的收款账号。');
   }
-  const { options } = await findBank(fields.payee);
-  const matches = options.filter(row => row.bankName === fields.bankName && row.bankAccount === fields.bankAccount);
-  if (data.bankManual === true) {
-    fields.bankCode = matches.length === 1 ? matches[0].bankCode : '';
-  } else if ((options.length > 1 && data.bankChosen !== true) ||
-      matches.filter(row => row.bankCode === fields.bankCode).length !== 1) {
-    throw new Error('维度表中的银行信息已变化，请点击「重新匹配」并核对。');
-  }
-  if (fields.bankCode && (!/^\d{12}$/.test(fields.bankCode) || /^0+$/.test(fields.bankCode))) {
-    throw new Error('请核对维度表中的收款银行行号。');
-  }
-  if (!fields.bankCode && !fields.bankName) {
-    throw new Error('缺少有效行号，请核对收款银行全名。');
-  }
   if (fields.date) {
     const parsed = new Date(`${fields.date}T00:00:00Z`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fields.date) || !Number.isFinite(+parsed) || !parsed.toISOString().startsWith(fields.date)) {
@@ -78,7 +64,25 @@ async function validateFields(form, findBank) {
   if ([fields.contractAmount, fields.paymentAmount].some(value => value && !amount.test(value))) throw new Error('请核对金额，填写最多两位小数。');
   if (fields.paymentAmount && Number(fields.paymentAmount) === 0) throw new Error('本次付款金额应大于零。');
   if (fields.prepayment && !['是', '否'].includes(fields.prepayment)) throw new Error('请核对是否为预付款。');
-  return { oaUrl, fields, existingInvoicesOnly: data.existingInvoicesOnly === true };
+  return { data, oaUrl, fields, existingInvoicesOnly: data.existingInvoicesOnly === true };
+}
+
+function validateBank(fields, data, check) {
+  if (check.error) throw new Error(check.error);
+  if (data.contractAccountVerified && !check.account) throw new Error('本次未能再次核实合同收款账号，请重新读取资料。');
+  const matches = check.options.filter(row => row.bankName === fields.bankName && row.bankAccount === fields.bankAccount);
+  if (data.bankManual === true && !check.account) {
+    fields.bankCode = matches.length === 1 ? matches[0].bankCode : '';
+  } else if ((check.options.length > 1 && data.bankChosen !== true) ||
+      matches.filter(row => row.bankCode === fields.bankCode).length !== 1) {
+    throw new Error('维度表中的银行信息已变化，请点击「重新匹配」并核对。');
+  }
+  if (fields.bankCode && (!/^\d{12}$/.test(fields.bankCode) || /^0+$/.test(fields.bankCode))) {
+    throw new Error('请核对维度表中的收款银行行号。');
+  }
+  if (!fields.bankCode && !fields.bankName) {
+    throw new Error('缺少有效行号，请核对收款银行全名。');
+  }
 }
 
 async function readBytes(request, limit) {
@@ -93,14 +97,15 @@ async function readBytes(request, limit) {
   return Buffer.concat(chunks, size);
 }
 
-async function parsePayment(request, findBank, parsePayables) {
+async function parsePayment(request, findBank, parsePayables, parseContract) {
   const contentType = request.headers['content-type'] ?? '';
   if (!contentType.startsWith('multipart/form-data;')) throw new Error('申请资料格式无效。');
   const body = await readBytes(request, MAX_PAYMENT_BYTES);
   const form = await new Response(body, { headers: { 'Content-Type': contentType } }).formData();
-  const input = await validateFields(form, findBank);
+  const { data, ...input } = validateFields(form);
   const invoiceFiles = form.getAll('invoice');
-  const attachmentFiles = form.getAll('attachment');
+  const attachmentFiles = [...form].filter(([key]) => key === 'attachment' || key === 'contract').map(([, file]) => file);
+  const contractFiles = new Set(form.getAll('contract').map(file => file.name));
   const payableFiles = form.getAll('payable');
   if (!invoiceFiles.length) throw new Error('请至少选择一份需要扫描的发票。');
   if (invoiceFiles.length + attachmentFiles.length + payableFiles.length > 100) throw new Error('请将资料拆分到对应申请，每单最多 100 份文件。');
@@ -142,13 +147,24 @@ async function parsePayment(request, findBank, parsePayables) {
   const invoices = await load(invoiceFiles, true);
   if (input.existingInvoicesOnly) validateExistingInvoices(invoices, invoiceDetails);
   const attachments = await load(attachmentFiles, false);
+  // Re-read the actual files sent to this local process. Do not trust preview
+  // flags or accept a different bank account after the user has selected files.
+  const contracts = [];
+  for (const file of attachments) {
+    if (contractFiles.has(file.name) || /^(?:采购)?合同.*\.(?:pdf|jpe?g|png)$/iu.test(file.name)) {
+      contracts.push(await parseContract(file.buffer, file.name));
+    }
+  }
+  const { options } = await findBank(input.fields.payee);
+  const check = reconcileBank(input.fields.payee, invoiceDetails, contracts, options);
+  validateBank(input.fields, data, check);
   const batches = [];
   for (const file of await load(payableFiles, false)) {
     if (!/\.xlsx?$/iu.test(file.name)) throw new Error('应付单须为 XLS 或 XLSX。');
     try { batches.push(await parsePayables(file.buffer)); }
     catch { batches.push(null); }
   }
-  const payable = matchPayables(batches, invoiceDetails, input.fields.payee);
+  const payable = matchPayables(batches, invoiceDetails, input.fields.payee, contracts, check.account);
   // The original invoice is retained with supporting files as well as scanned into the invoice table.
   return { ...input, invoices, invoiceDetails, payable, attachments: [...attachments, ...invoices], invoiceFingerprints };
 }
@@ -295,7 +311,7 @@ export async function startPaymentServer({
     const report = message => log(`[第 ${task} 单] ${message}`);
     const step = trackStep(report, '正在核对本单资料和上传条件。');
     try {
-      const { invoiceFingerprints, ...input } = await parsePayment(request, findBank, parsePayables);
+      const { invoiceFingerprints, ...input } = await parsePayment(request, findBank, parsePayables, parseContract);
       if ([...invoiceFingerprints].some(key => attempted.has(key))) {
         step.stop();
         report('已处理过本单发票，已拦截重复运行。');

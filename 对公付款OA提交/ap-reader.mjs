@@ -37,7 +37,7 @@ function* blocks(buffer) {
       if (!text) continue;
       const { r, c } = XLSX.utils.decode_cell(address);
       if (!rows.has(r)) rows.set(r, []);
-      rows.get(r).push({ c, text });
+      rows.get(r).push({ c, text, type: cell.t, printed: cell.w });
     }
     if (!rows.size) continue;
     let block = [];
@@ -91,6 +91,15 @@ function cents(text) {
   return value;
 }
 
+function materialCode(cell) {
+  if (!cell || !/[\p{L}\d]/u.test(cell.text)) return '';
+  if (cell.type === 's') return cell.text;
+  if (cell.type !== 'n' || !/^\d{1,15}$/.test(cell.text)) return '';
+  // Retain leading zeros from an integer mask, never an abbreviated display.
+  if (/^0\d+$/.test(cell.printed) && Number(cell.printed) === Number(cell.text)) return cell.printed;
+  return cell.text;
+}
+
 export function readPayables(buffer) {
   const result = new Map();
   let pending = null;
@@ -101,14 +110,19 @@ export function readPayables(buffer) {
     if (pending && (pending.number !== number || pending.supplier !== supplier)) {
       throw new Error('上一应付单缺少合计或跨页单据不一致。');
     }
-    pending ??= { number, supplier, sum: 0, count: 0 };
-    let column, items;
+    pending ??= { number, supplier, sum: 0, count: 0, rows: [] };
+    let column, items, codeColumn, quantityColumn;
     for (const row of rows.slice(start)) {
       const gross = row.filter(isGross);
       if (gross.length) {
         items = row.filter(cell => /^物料(?:编码|名称)$/u.test(label(cell.text))).map(cell => cell.c);
-        if (gross.length !== 1 || !items.length) throw new Error('应付单明细表头缺失或重复。');
+        if (!pending || gross.length !== 1 || !items.length) throw new Error('应付单明细表头缺失或重复。');
         column = gross[0].c;
+        const codes = row.filter(cell => label(cell.text) === '物料编码');
+        const quantities = row.filter(cell => /^(?:计价)?数量$/u.test(label(cell.text)));
+        if (codes.length !== 1 || quantities.length !== 1) pending.rows = null;
+        codeColumn = codes[0]?.c;
+        quantityColumn = quantities[0]?.c;
         continue;
       }
       const amount = row.find(cell => cell.c === column)?.text;
@@ -120,12 +134,19 @@ export function readPayables(buffer) {
       if (item) {
         pending.sum += grossCents;
         pending.count++;
+        // Never compare a partial set of lines to a contract.
+        if (pending.rows) {
+          const code = materialCode(row.find(cell => cell.c === codeColumn));
+          const quantity = row.find(cell => cell.c === quantityColumn)?.text || '';
+          if (!code || !/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(quantity) || !/[1-9]/.test(quantity)) pending.rows = null;
+          else pending.rows.push({ code, quantity: quantity.replaceAll(',', ''), amountCents: grossCents });
+        }
         continue;
       }
       if (!pending.count || pending.sum !== grossCents) throw new Error('应付单价税合计与逐行金额之和不一致。');
-      // Keep conflicting copies for supplier and amount checks in matchPayables.
-      const key = JSON.stringify([number.split('/').sort(), supplier, grossCents]);
-      if (!result.has(key)) result.set(key, { number, supplier, grossCents });
+      // Keep conflicting copies for supplier, amount and detail checks in matchPayables.
+      const key = JSON.stringify([number.split('/').sort(), supplier, grossCents, pending.rows]);
+      if (!result.has(key)) result.set(key, { number, supplier, grossCents, ...(pending.rows && { rows: pending.rows }) });
       pending = null;
     }
   }

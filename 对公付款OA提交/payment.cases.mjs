@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseInvoiceRows } from './invoice.mjs';
 import { approveBrowser, startPaymentServer } from './payment-assistant.mjs';
-import { formatCents, groupFiles, inspectGroup, matchPayables, summarizeContracts } from './payment-data.mjs';
+import { formatCents, groupFiles, inspectGroup, matchPayables, reconcileBank, summarizeContracts } from './payment-data.mjs';
 
 function localFile(path, content = path) {
   const file = new File([content], path.split('/').at(-1));
@@ -166,10 +166,71 @@ test('无销方时仅用全部合同共同的乙方匹配银行，冲突和缺�
   assert.equal(await payee([a, a], ['']), a);
   assert.equal(await payee([a, b]), '');
   assert.equal(await payee([a, undefined]), '');
-  assert.equal(await payee([a], [b]), '');
+  assert.equal(await payee([a], [b]), b);
   assert.equal(await payee([a], [a, b]), '');
   assert.equal(await payee(['样品(杭州)有限公司'], [a]), a);
   assert.equal(await payee([undefined], [a]), a);
+});
+
+test('以发票销方为准，合同只按乙方账号筛选维度表，账号不能靠手填或补零纠正', () => {
+  const seller = '示例五金有限公司';
+  const bankAccount = '0001234567890001';
+  const contract = { supplier: '示例伍金有限公司', bankAccount };
+  const bank = { bankName: '示例银行', bankAccount, bankCode: '123456789012' };
+  const banks = [{ ...bank, bankAccount: bankAccount.slice(1) }, bank];
+  const check = (contracts, options = banks, payee = seller, invoices = [{ seller }]) =>
+    reconcileBank(payee, invoices, contracts, options);
+  assert.deepEqual(check([contract]).options, [bank]);
+  assert.equal(check([contract, contract]).account, bankAccount);
+  assert.equal(check([contract], [bank, { ...bank, bankCode: '234567890123' }]).options.length, 2);
+  assert.equal(check([{ supplier: seller }]).account, undefined);
+  assert.deepEqual(check([]).options, banks);
+  const invoice = parseInvoiceRows(['购买方 名称：甲 销售方 名称：乙', '购买方 名称：甲 销售方 名称：丙']);
+  assert.ok(invoice.sellerConflict);
+  assert.equal(parseInvoiceRows(['购买方 名称：甲 销售方 名称：乙（杭州）公司',
+    '购买方 名称：甲 销售方 名称：乙(杭州)公司']).seller, '乙（杭州）公司');
+  for (const invalid of [
+    check([contract], [{ bankAccount, bankCode: '', bankName: '' }]),
+    check([contract], []), check([contract], banks.slice(0, 1)), check([{ ...contract, bankAccount: '' }]),
+    check([contract, {}]), check([contract, { bankAccount: '123456789' }]),
+    check([{ bankAccountIssue: '账号异常' }]), check([contract], banks, contract.supplier),
+    check([contract], banks, seller, [{ seller }, { seller: '其他' }]), check([], banks, seller, [invoice]),
+  ]) {
+    assert.deepEqual(invalid.options, []);
+    assert.ok(invalid.error);
+  }
+});
+
+test('试制中心网购按完整账号、单票金额和不重不漏的明细回填，保留不同供应商的原限制', () => {
+  const seller = '示例有限公司', account = '001234567890';
+  const invoice = { seller, number: '12345678901234567890', grossCents: 300 };
+  const a = { code: '01', quantity: '5.00', amountCents: 100 };
+  const b = { code: '02', quantity: '0.5', amountCents: 200 };
+  const contract = { bankAccount: account, totalCents: 300, rows: [a, b] };
+  const ap = { number: 'AP001', grossCents: 300, supplier: '试制中心网购', rows: [b, { ...a, quantity: '5' }] };
+  const match = (docs, verified = account, bills = [invoice], contracts = [contract]) =>
+    matchPayables([docs], bills, seller, contracts, verified);
+  assert.equal(match([ap, { ...ap, rows: [a, b] }]).number, 'AP001');
+  const first = { ...ap, grossCents: 100, rows: [a] };
+  const second = { ...ap, number: 'AP002', grossCents: 200, rows: [b] };
+  assert.equal(match([first, first, second]).number, 'AP001/AP002');
+  const numbered = { ...contract, number: 'CT01' };
+  assert.equal(match([ap], account, [invoice], [numbered, numbered]).number, 'AP001');
+  assert.equal(match([ap, { ...ap, number: 'AP002' }], account,
+    [{ ...invoice, grossCents: 600 }], [numbered, numbered]).number, '');
+  for (const result of [
+    match([ap], account, [invoice], [numbered, { ...numbered, rows: [a] }]),
+    match([ap], ''), match([ap], account.slice(1)), match([ap], account, [invoice, invoice]),
+    match([ap], account, [{ ...invoice, grossCents: 301 }]), match([ap], account, [invoice], []),
+    match([{ ...ap, supplier: '其他企业' }]), match([{ ...ap, rows: undefined }]),
+    match([ap, { ...ap, rows: [a, { ...b, quantity: '1' }] }]),
+    match([{ ...ap, rows: [a, a, a] }]), match([{ ...ap, rows: [a, { ...b, quantity: '0' }] }]),
+    match([{ ...ap, rows: [{ ...a, code: '1' }, b] }]),
+    match([{ ...ap, rows: [{ ...a, amountCents: 200 }, { ...b, amountCents: 100 }] }]),
+  ]) {
+    assert.equal(result.number, '');
+    assert.equal(result.display, 'AP001');
+  }
 });
 
 test('contract notes use unique codes, all line quantities, precise units and signed months', () => {
@@ -240,6 +301,10 @@ test('local server requires confirmation, prepares both invoice destinations and
     getContext: () => ({}), settingsPath, log: line => logs.push(line),
     findBank: async payee => ({ options: payee === '示例供方' ? options : [], warnings: [] }),
     parseContract: async (bytes, name) => {
+      if (name === '合同.pdf') {
+        assert.equal(bytes.toString(), '合同.pdf');
+        return sample;
+      }
       assert.equal(bytes.toString(), 'data');
       assert.equal(name, '样本.pdf');
       return sample;

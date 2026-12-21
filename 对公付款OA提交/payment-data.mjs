@@ -38,9 +38,38 @@ export function formatCents(cents) {
   return `${cents < 0 ? '-' : ''}${Math.trunc(absolute / 100)}.${String(absolute % 100).padStart(2, '0')}`;
 }
 
+const compact = text => String(text ?? '').normalize('NFKC').replace(/\s+/gu, '');
+
 function consensus(invoices, field) {
-  const values = new Set(invoices.map(invoice => invoice?.[field]).filter(Boolean));
-  return values.size === 1 ? values.values().next().value : '';
+  const values = invoices.map(invoice => invoice?.[field]).filter(Boolean);
+  return new Set(values.map(compact)).size === 1 ? values[0] : '';
+}
+
+// The invoice identifies the payee. Only accept accounts from that payee's
+// dimension rows, using the contract as independent evidence, never as a bank source.
+export function reconcileBank(payee, invoices, contracts, options) {
+  const stop = error => ({ options: [], error });
+  const seller = consensus(invoices, 'seller');
+  if (invoices.some(i => i?.sellerConflict || (i?.seller && !seller))) {
+    return stop('发票销售方不一致，请按销售方分单。');
+  }
+  if (seller && compact(seller) !== compact(payee)) return stop('收款单位必须与发票销售方一致。');
+  const conflict = seller && contracts.some(c => c?.supplierConflict || (c?.supplier && compact(c.supplier) !== compact(seller)));
+  const issue = contracts.find(c => c?.bankAccountIssue)?.bankAccountIssue;
+  if (issue) return stop(issue);
+  const accounts = new Set(contracts.map(c => c?.bankAccount).filter(Boolean));
+  if (accounts.size > 1) return stop('多份合同收款账号不一致，请分单核对。');
+  if (!accounts.size) {
+    if (conflict) return stop('合同供应方与发票销售方不同，未识别到合同收款账号，无法交叉核对。');
+    return { options, note: contracts.length ? '未读到合同收款账号，请按原件核对。' : '' };
+  }
+  if (contracts.some(c => !c?.bankAccount)) return stop('部分合同缺少可核验的收款账号，请核对原件。');
+  const [account] = accounts;
+  const sameAccount = options.filter(row => row.bankAccount === account);
+  if (!sameAccount.length) return stop('合同收款账号与该收款单位的银行维度表未匹配，请核对合同和维度表。');
+  const matched = sameAccount.filter(row => row.bankName || /^\d{12}$/.test(row.bankCode) && /[1-9]/.test(row.bankCode));
+  if (!matched.length) return stop('账号一致，请先在银行维度表补全银行名称或有效行号，再点击「重新匹配」。');
+  return { options: matched, account, note: '合同收款账号与银行维度表逐位一致。' };
 }
 
 // Sum decimal quantities as scaled integers, keeping the precision of each unit.
@@ -65,11 +94,9 @@ function quantities(rows) {
   }).join('、');
 }
 
-export function summarizeContracts(contracts) {
+function distinctContracts(contracts) {
   const warnings = [];
   const unique = new Map();
-  const result = { order: '', contractAmount: '', notes: '', prepayment: '', warnings };
-  if (!contracts.length) return result;
   let conflict = false;
   for (const [index, contract] of contracts.entries()) {
     const number = contract.number?.normalize('NFKC').replace(/\s+/gu, '');
@@ -87,9 +114,15 @@ export function summarizeContracts(contracts) {
       warnings.push(`合同号 ${number} 重复，金额和数量只统计一次。`);
     }
   }
-  const items = [...unique.values()];
-  const numbered = [...unique.keys()].every(key => typeof key === 'string');
-  if (numbered) result.order = [...unique.keys()].join('/');
+  return { items: [...unique.values()], keys: [...unique.keys()], conflict, warnings };
+}
+
+export function summarizeContracts(contracts) {
+  const { items, keys, conflict, warnings } = distinctContracts(contracts);
+  const result = { order: '', contractAmount: '', notes: '', prepayment: '', warnings };
+  if (!contracts.length) return result;
+  const numbered = keys.every(key => typeof key === 'string');
+  if (numbered) result.order = keys.join('/');
   else warnings.push('合同编号不完整，请根据附件核对并补全合同/订单号。');
   if (conflict) return result;
   // A deposit clause alone does not mean this application pays the deposit.
@@ -121,9 +154,24 @@ export function summarizeContracts(contracts) {
   return result;
 }
 
+// Internal purchasing labels alone cannot bind an AP document to a supplier.
+// Compare every line including repetitions, independently of print order.
+function materialKeys(rows, total) {
+  if (!rows?.length || rows.reduce((sum, row) => sum + row.amountCents, 0) !== total) return null;
+  const keys = [];
+  for (const row of rows) {
+    const code = compact(row.code);
+    const quantity = String(row.quantity ?? '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+    if (!code || code === '/' || !/^\d+(\.\d+)?$/.test(quantity) || !/[1-9]/.test(quantity) ||
+        !Number.isSafeInteger(row.amountCents) || row.amountCents < 0) return null;
+    keys.push(JSON.stringify([code, quantity, row.amountCents]));
+  }
+  return keys.sort();
+}
+
 // Only source verified header numbers from this batch. Never infer an invoice
 // allocation from the amount or order of several different invoices.
-export function matchPayables(batches, invoices, payee) {
+export function matchPayables(batches, invoices, payee, contracts = [], verifiedAccount = '') {
   const docs = batches.flatMap(batch => batch || []).map(doc => ({
     ...doc, ids: [...new Set((doc.number || '').split('/'))],
   }));
@@ -134,28 +182,49 @@ export function matchPayables(batches, invoices, payee) {
   if (batches.some(batch => !batch?.length) || numbers.some(n => !/^AP\d+$/.test(n))) {
     return manual('应付单未全部识别，暂不回填，请核对原件。');
   }
-  const same = str => str?.normalize('NFKC').replace(/\s+/gu, '');
-  if (!same(payee) || docs.some(doc => same(doc.supplier) !== same(payee))) return manual('应付单供应商和收款单位未能匹配。');
+  const internal = docs.every(doc => compact(doc.supplier) === '试制中心网购');
+  if (!compact(payee) || (!internal && docs.some(doc => compact(doc.supplier) !== compact(payee)))) {
+    return manual('应付单供应商和收款单位未能匹配。');
+  }
   // A header can have several IDs sharing one total. Count identical groups once,
   // but never guess an allocation when different groups overlap.
-  const totals = new Map();
+  const unique = new Map();
   let groupedCount = 0;
-  for (const { ids, grossCents } of docs) {
-    const key = ids.sort().join('/');
-    if (totals.has(key)) {
-      if (totals.get(key) !== grossCents) return manual('同一应付单号的价税合计不一致，请核对原件。');
+  for (const doc of docs) {
+    const key = doc.ids.sort().join('/');
+    const prior = unique.get(key);
+    if (prior) {
+      if (prior.grossCents !== doc.grossCents) return manual('同一应付单号的价税合计不一致，请核对原件。');
+      if (internal && JSON.stringify(materialKeys(prior.rows, prior.grossCents)) !== JSON.stringify(materialKeys(doc.rows, doc.grossCents))) {
+        return manual('同一应付单号的明细不一致，请核对原件。');
+      }
       continue;
     }
-    groupedCount += ids.length;
-    totals.set(key, grossCents);
+    groupedCount += doc.ids.length;
+    unique.set(key, doc);
   }
   if (groupedCount !== numbers.length) return manual('应付单合并金额涉及部分重叠编号，无法拆分，请核对原件。');
   if (invoices.length !== 1) return manual('多张发票需逐行确认应付单归属，请按所列编号在 OA 分配。');
   const invoice = invoices[0];
-  const total = [...totals.values()].reduce((sum, amount) => sum + amount, 0);
-  if (!invoice?.number || same(invoice.seller) !== same(payee) || !Number.isSafeInteger(total) ||
+  const originals = [...unique.values()];
+  const total = originals.reduce((sum, doc) => sum + doc.grossCents, 0);
+  if (!invoice?.number || compact(invoice.seller) !== compact(payee) || !Number.isSafeInteger(total) ||
       docs.some(doc => !Number.isSafeInteger(doc.grossCents) || doc.grossCents <= 0) || total !== invoice.grossCents) {
     return manual('请核对应付单价税合计、发票金额和销方，暂不回填。');
+  }
+  if (internal) {
+    if (!verifiedAccount || !contracts.length || contracts.some(c => c?.bankAccount !== verifiedAccount)) {
+      return manual('应付单供应商为试制中心网购，需先核对合同收款账号和银行维度表。');
+    }
+    const { items, conflict } = distinctContracts(contracts);
+    const actual = originals.map(doc => materialKeys(doc.rows, doc.grossCents));
+    const expected = items.map(c => materialKeys(c.rows, c.totalCents));
+    if (conflict || items.reduce((sum, c) => sum + c.totalCents, 0) !== total ||
+        actual.includes(null) || expected.includes(null) ||
+        JSON.stringify(actual.flat().sort()) !== JSON.stringify(expected.flat().sort())) {
+      return manual('试制中心网购应付单与合同的物料编码、数量或金额未能逐行核对，请人工确认单号。');
+    }
+    return { number: display, display, reason: '应付单为试制中心网购，合同账号、物料明细及发票金额已核对，将填入单据编号。' };
   }
   return { number: display, display, reason: '供应商和价税合计已核对，将填入对应的发票明细。' };
 }
@@ -231,18 +300,19 @@ export async function inspectGroup(group, readInvoice, readContract, readPayable
   if (!invoices.length) warnings.push('未按文件名找到发票，请在附件清单核对分类。');
   else if (!allRecognized) warnings.push('部分发票需在 OA 票夹识别，价税合计待核对。');
   if (duplicateNumber) warnings.push('同一发票号码出现在多个文件中，请只保留一份用于扫描。');
-  const seller = consensus(invoices, 'seller');
+  const seller = invoices.some(i => i?.sellerConflict) ? '' : consensus(invoices, 'seller');
   const buyer = consensus(invoices, 'buyer');
-  if (invoices.some(invoice => invoice?.seller) && !seller) warnings.push('发票销方不一致，请按收款单位分别准备。');
+  const hasSeller = invoices.some(i => i?.seller || i?.sellerConflict);
+  if (hasSeller && !seller) warnings.push('发票销方不一致，请按收款单位分别准备。');
   if (invoices.some(invoice => invoice?.buyer) && !buyer) warnings.push('发票购方不一致，请核对业务所属公司。');
   const contracts = files.filter(entry => entry.kind === 'contract' && !entry.duplicateOf);
   const suppliers = contracts.map(entry => entry.contract?.supplier).filter(Boolean);
-  const partyNames = new Set([...suppliers, seller].filter(Boolean).map(s => s.normalize('NFKC').replace(/\s+/gu, '')));
+  const partyNames = new Set([...suppliers, seller].filter(Boolean).map(compact));
   let payee = seller || '';
   if (partyNames.size > 1 || contracts.some(entry => entry.contract?.supplierConflict)) {
-    payee = '';
-    warnings.push('供应方全称存在冲突，未自动匹配收款银行，请核对合同与发票。');
-  } else if (!invoices.some(i => i?.seller) && suppliers.length && suppliers.length === contracts.length) {
+    warnings.push(seller ? '合同识别的供应方与发票不同，收款单位取发票销售方，请核对合同收款账号。'
+      : '合同供应方全称存在冲突，请核对原件。');
+  } else if (!hasSeller && suppliers.length && suppliers.length === contracts.length) {
     payee = suppliers[0];
     warnings.push('收款单位取自合同乙方，请按发票核对全称和维度表银行信息。');
   }

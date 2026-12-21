@@ -29,6 +29,55 @@ const page = (number = 'AP00003', supplier = '示例零件公司') => [
 const expected = { number: 'AP00003', supplier: '示例零件公司', grossCents: 120030 };
 const parse = rows => readPayables(workbook([rows]));
 
+function detailed(number) {
+  const rows = page(number);
+  rows[3][2] = '计价数量';
+  rows[4][2] = '1,000.0100';
+  rows[5][2] = 1.234567;
+  return rows;
+}
+
+const lines = [
+  { code: '001', quantity: '1000.0100', amountCents: 120010 },
+  { code: '002', quantity: '1.234567', amountCents: 20 },
+];
+
+test('读取全部明细的编码、数量与逐行金额，保持前导零和数量精度', () => {
+  for (const type of ['xls', 'xlsx']) {
+    const rows = detailed();
+    if (type === 'xls') rows[3][2] = '数量';
+    assert.deepEqual(readPayables(workbook([rows], type)), [{ ...expected, rows: lines }]);
+  }
+});
+
+test('明细列不唯一或某行缺失有效编码或数量时仍能取号，不返回局部明细', () => {
+  for (const [r, c, value] of [
+    [3, 5, '物料编码'], [3, 5, '数量'], [3, 0, '规格'], [5, 0, ''], [5, 0, '/'],
+    [5, 0, 1234567890123456], [5, 2, ''], [5, 2, '0.00'], [5, 2, '-5'], [5, 2, '1,01'], [5, 2, '1E3'],
+  ]) {
+    const rows = detailed();
+    rows[r][c] = value;
+    assert.deepEqual(parse(rows), [expected]);
+  }
+});
+
+test('分页与并排明细按单据区分，同额但明细不同的重复单据保留供核对', () => {
+  const first = detailed().slice(0, 5);
+  const next = detailed();
+  next.splice(4, 1);
+  const changed = detailed();
+  changed[5][0] = '003';
+  const paired = detailed().map((row, i) => {
+    row.length = 10;
+    return row.concat(changed[i]);
+  });
+  assert.deepEqual(readPayables(workbook([first, next, paired, page()])), [
+    { ...expected, rows: lines }, { ...expected, rows: [lines[0], { ...lines[1], code: '003' }] }, expected,
+  ]);
+  next[3][2] = '规格';
+  assert.deepEqual(readPayables(workbook([first, next])), [expected]);
+});
+
 test('金蝶套打 XLS 和 XLSX 从单据编号保留前导零，忽略明细中的 AP 源单号', () => {
   for (const type of ['xls', 'xlsx']) {
     assert.deepEqual(readPayables(workbook([[[], ...page()]], type)), [expected]);

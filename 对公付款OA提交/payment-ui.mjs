@@ -1,4 +1,4 @@
-import { formatCents, groupFiles, INVOICE_EXTENSION, inspectGroup, matchPayables, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
+import { formatCents, groupFiles, INVOICE_EXTENSION, inspectGroup, matchPayables, reconcileBank, MAX_INVOICE_BYTES, MAX_PAYMENT_BYTES } from './payment-data.mjs';
 import { termLabel } from './payment-date.mjs';
 
 const $ = id => document.getElementById(id);
@@ -32,6 +32,7 @@ let lookupVersion = 0;
 let lookupTimer;
 let lookingUp = false;
 let bankOptions = [];
+let bankCheck = {};
 const kinds = { invoice: '发票', contract: '合同', payable: '应付单（取号）', receipt: '入库单', statement: '对账单', other: '其他资料' };
 const states = {
   idle: '选择资料并核对后运行。',
@@ -118,6 +119,7 @@ function matchBank({ preserve = false, debounce = false } = {}) {
   if (!previous) active.chosenBank = null;
   active.bankPayee = payee;
   bankOptions = [];
+  bankCheck = {};
   bankChoice.replaceChildren(new Option('请选择收款银行和账号', ''));
   $('bank-choices').hidden = true;
   if (!previous) setBank(null);
@@ -132,7 +134,19 @@ function matchBank({ preserve = false, debounce = false } = {}) {
       .catch(() => ({ options: [], warnings: ['无法读取银行维度表，请重新匹配或手工核对。'] }));
     if (version !== lookupVersion) return;
     lookingUp = false;
-    bankOptions = data.options;
+    const { invoices, contracts } = documents();
+    bankCheck = reconcileBank(payee, invoices, contracts, data.options);
+    bankOptions = bankCheck.options;
+    if (bankCheck.error) {
+      bankHint.textContent = bankCheck.error;
+      bankHint.classList.add('issue');
+      syncControls();
+      return;
+    }
+    if (bankCheck.account && bankOptions.length === 1 && data.options.length > 1) {
+      data.warnings = [];
+      if (!validBankCode(bankOptions[0].bankCode)) data.warnings.push('已匹配的账号缺少有效行号，请核对银行全名。');
+    }
     for (const [index, row] of bankOptions.entries()) {
       const name = row.bankName || (validBankCode(row.bankCode) ? '按行号查询' : '待补银行');
       bankChoice.add(new Option(`${name}　${row.bankAccount || '待补账号'}${row.bankCode ? '　行号 ' + row.bankCode : ''}`, String(index)));
@@ -147,7 +161,7 @@ function matchBank({ preserve = false, debounce = false } = {}) {
       if (selected >= 0) bankChoice.value = String(selected);
     }
     if (previous && !selectedBank()) data.warnings.push('已保留当前填写的信息，请重新核对。');
-    bankHint.textContent = data.warnings.join(' ') || '已按供应商全称匹配维度表。';
+    bankHint.textContent = [bankCheck.note, ...data.warnings].filter(Boolean).join(' ') || '已按供应商全称匹配维度表。';
     bankHint.classList.toggle('issue', data.warnings.length > 0);
     syncControls();
   }, debounce ? 320 : 0);
@@ -157,10 +171,18 @@ function eligibleEntries() {
   return (active?.report?.files ?? []).filter(item => !item.duplicateOf);
 }
 
-function updatePayable() {
+function documents() {
   const entries = eligibleEntries();
-  const result = matchPayables(entries.filter(e => e.kind === 'payable').map(e => e.payables),
-    entries.filter(e => e.kind === 'invoice').map(e => e.invoice), $('payee').value);
+  return {
+    batches: entries.filter(e => e.kind === 'payable').map(e => e.payables),
+    invoices: entries.filter(e => e.kind === 'invoice').map(e => e.invoice),
+    contracts: entries.filter(e => e.kind === 'contract').map(e => e.contract),
+  };
+}
+
+function updatePayable(bank) {
+  const { batches, invoices, contracts } = documents();
+  const result = matchPayables(batches, invoices, $('payee').value, contracts, bank && bankCheck.account);
   $('payable-number').value = result.display;
   $('payable-hint').textContent = result.reason;
   $('payable-hint').classList.toggle('issue', !result.number);
@@ -188,15 +210,16 @@ function syncControls() {
   details.disabled = frozen || !active?.report;
   const awaitingChoice = bankOptions.length > 1 && !bankChoice.value;
   const bank = selectedBank();
+  if (active?.report) updatePayable(bank);
   $('bankCode').value = bank?.bankCode ?? '';
   $('bankName').required = !validBankCode(bank?.bankCode);
   $('bankName').placeholder = $('bankName').required ? '请填写开户银行及支行全称' : '由 OA 按行号查询';
   $('bankName').disabled = $('bankAccount').disabled = lookingUp || awaitingChoice;
-  const manualBank = !lookingUp && !awaitingChoice && $('payee').value.trim() && !bank;
+  const manualBank = !lookingUp && !awaitingChoice && !bankCheck.error && !bankCheck.account && $('payee').value.trim() && !bank;
   $('bank-review').hidden = !manualBank;
   const account = $('bankAccount').value.replace(/\s+/gu, '');
   $('bankAccount').setCustomValidity(account && (!/^\d+$/.test(account) || !/[1-9]/.test(account)) ? '请核对账号，填写完整数字。' : '');
-  const bankReady = !lookingUp && !awaitingChoice && (!$('bankName').required || $('bankName').value.trim())
+  const bankReady = !bankCheck.error && (!bankCheck.account || bank) && !lookingUp && !awaitingChoice && (!$('bankName').required || $('bankName').value.trim())
     && /^\d+$/.test(account) && /[1-9]/.test(account) && (!manualBank || bankChecked.checked);
   const entries = eligibleEntries();
   invoiceWarning.hidden = !existingInvoicesOnly.checked || !entries.some(({ kind, invoice }) =>
@@ -373,7 +396,6 @@ function fillSuggestions(draft, report) {
   }
   draft.suggestions = suggestions;
   showDateHint(report.paymentDate);
-  updatePayable();
   matchBank({ preserve: true });
   gross.value = Number.isSafeInteger(report.grossCents) ? formatCents(report.grossCents) : '';
 }
@@ -422,6 +444,7 @@ function openGroup(index) {
   clearTimeout(lookupTimer);
   lookingUp = false;
   bankOptions = [];
+  bankCheck = {};
   $('bank-choices').hidden = true;
   bankChecked.checked = false;
   if (active) active.values = captureFields();
@@ -467,7 +490,6 @@ folder.addEventListener('change', () => {
 groups.addEventListener('change', () => openGroup(Number(groups.value)));
 $('date').addEventListener('input', () => showDateHint(active.report.paymentDate));
 $('payee').addEventListener('input', () => {
-  updatePayable();
   matchBank({ debounce: true });
 });
 $('refresh-bank').addEventListener('click', () => matchBank());
@@ -482,6 +504,11 @@ bankChoice.addEventListener('change', () => {
 });
 for (const name of ['bankName', 'bankAccount']) $(name).addEventListener('input', () => {
   bankChecked.checked = false;
+  if (bankCheck.error || (bankCheck.account && !selectedBank())) {
+    bankHint.classList.add('issue');
+    bankHint.textContent = bankCheck.error || '银行信息与合同及维度表不一致，请点击「重新匹配」。';
+    return;
+  }
   bankHint.classList.toggle('issue', !selectedBank());
   bankHint.textContent = selectedBank() ? '已匹配维度表。' : '已手动修改，请核对银行全称和账号。';
   const account = $('bankAccount').value.replace(/\s+/gu, '');
@@ -505,11 +532,12 @@ form.addEventListener('submit', async event => {
   const bank = selectedBank();
   data.append('fields', JSON.stringify({
     ...captureFields(), oaUrl: oaUrl.value.trim(), confirmed: confirmed.checked,
+    contractAccountVerified: Boolean(bankCheck.account),
     existingInvoicesOnly: existingInvoicesOnly.checked,
     bankCode: bank?.bankCode || '', bankManual: !bank && bankChecked.checked, bankChosen: bankOptions.length > 1,
   }));
   for (const item of eligibleEntries()) {
-    data.append(['invoice', 'payable'].includes(item.kind) ? item.kind : 'attachment', item.file, item.file.name);
+    data.append(['invoice', 'payable', 'contract'].includes(item.kind) ? item.kind : 'attachment', item.file, item.file.name);
   }
 
   confirmed.checked = false;

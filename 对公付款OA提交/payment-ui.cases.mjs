@@ -220,8 +220,9 @@ test('folder preview, contract edits, account choices and confirmation stay with
 });
 
 // Generate a small text PDF so preview and server validation both read the same synthetic invoice.
-function invoicePdf(number, amount) {
+function invoicePdf(number, amount, seller = '') {
   const lines = ['发票号码：' + number, '价税合计（小写）￥' + amount, '开票日期：2026年12月09日'];
+  if (seller) lines.push('购买方名称：示例采购公司 销售方名称：' + seller);
   const chars = [...new Set(lines.join(''))];
   const stream = 'BT /F 10 Tf 10 700 Td ' + lines.map(line =>
     '<' + Buffer.from([...line].map(c => chars.indexOf(c) + 65)).toString('hex') + '> Tj 0 -20 Td').join(' ') + ' ET';
@@ -243,6 +244,76 @@ function invoicePdf(number, amount) {
   }
   return Buffer.from(pdf + xref + 'trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n' + pdf.length + '\n%%EOF');
 }
+
+test('发票销方与合同识别名称不同，按账号筛选，网购应付单明细回填，提交给本机时重新核对', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'oa-crosscheck-'));
+  const folder = join(dir, '供应商简称');
+  await mkdir(folder);
+  const seller = '示例五金有限公司';
+  const bank = { bankName: '示例支行', bankAccount: '000123456789', bankCode: '000123456780' };
+  const other = { ...bank, bankAccount: '0123456789' };
+  const rows = [{ code: '001', quantity: '2', amountCents: 300, unit: '件' }];
+  const contract = { isContract: true, supplier: '示例伍金有限公司', bankAccount: bank.bankAccount,
+    number: '', month: '2026-12', totalCents: 300, rows, warnings: [] };
+  const calls = [];
+  let options = [other, bank];
+  const server = await startPaymentServer({
+    settingsPath: join(dir, 'settings.json'), getContext: () => ({}),
+    parseContract: async () => contract,
+    parsePayables: () => [{ number: 'AP001', supplier: '试制中心网购', grossCents: 300, rows }],
+    findBank: async name => ({ options: name === seller ? options : [], warnings: [] }),
+    prepare: async (_, input) => { calls.push(input); return { message: '模拟结束' }; },
+  });
+  t.after(async () => { await server.close(); await rm(dir, { recursive: true, force: true }); });
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await writeFile(join(folder, '合同.pdf'), 'contract');
+  await writeFile(join(folder, '套打_应付单.XLS'), 'bill');
+  await writeFile(join(folder, '发票.pdf'), invoicePdf('1'.repeat(20), '3.00', seller));
+  await page.goto(server.url);
+  const at = id => page.locator('#' + id);
+  await at('folder:enabled').setInputFiles(folder);
+  await at('oaUrl').fill('https://oa.example.invalid/');
+  await page.getByText(/合同收款账号与银行维度表逐位一致/).waitFor();
+  assert.equal(await at('payee').inputValue(), seller);
+  assert.equal(await at('bankAccount').inputValue(), bank.bankAccount);
+  assert.equal(await at('bankCode').inputValue(), bank.bankCode);
+  assert.equal(await at('payable-number').inputValue(), 'AP001');
+  assert.match(await at('payable-hint').innerText(), /物料明细及发票金额已核对/);
+  await at('bankAccount').fill(other.bankAccount);
+  assert.ok(await at('confirmed').isDisabled());
+  assert.ok(await at('bank-review').isHidden());
+  await at('refresh-bank').click();
+  await at('confirmed:enabled').check();
+  contract.bankAccount = '111111111111';
+  await at('run').click();
+  await at('status').filter({ hasText: /合同收款账号.*未匹配/ }).waitFor();
+  assert.equal(calls.length, 0);
+  contract.bankAccount = '';
+  contract.supplier = '';
+  await at('confirmed:enabled').check();
+  await at('run').click();
+  await at('status').filter({ hasText: /未能再次核实合同收款账号/ }).waitFor();
+  assert.equal(calls.length, 0);
+  contract.bankAccount = bank.bankAccount;
+  options = [other];
+  await at('refresh-bank').click();
+  await at('bank-hint').filter({ hasText: /合同收款账号.*未匹配/ }).waitFor();
+  assert.equal(await at('bankAccount').inputValue(), '');
+  assert.ok(await at('confirmed').isDisabled());
+  options = [other, bank];
+  await at('refresh-bank').click();
+  await at('confirmed:enabled').check();
+  await at('run').click();
+  await page.getByText('模拟结束').waitFor();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].fields.payee, seller);
+  assert.equal(calls[0].fields.bankAccount, bank.bankAccount);
+  assert.equal(calls[0].payable.number, 'AP001');
+  assert.deepEqual(calls[0].attachments.map(f => f.name), ['合同.pdf', '发票.pdf']);
+});
 
 test('只引用预检金额，两个配对窗口连续运行时各自只显示本单回执', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'oa-paired-'));

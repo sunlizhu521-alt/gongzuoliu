@@ -62,11 +62,13 @@ export function parseInvoiceRows(rows) {
   const compact = rows.map(row => row.normalize('NFKC').replace(/\s+/gu, ''));
   const numbers = compact.flatMap(row => [...row.matchAll(/发票号码:(\d{20})(?!\d)/gu)].map(match => match[1]));
   const parties = rows.map(invoiceParties).filter(Boolean);
+  const sellers = new Set(parties.map(item => item.seller.normalize('NFKC').replace(/\s+/gu, '')));
   return {
     number: unique(numbers, ''),
     date: unique(compact.map(invoiceDate).filter(Boolean), ''),
     grossCents: unique(compact.map(invoiceGross).filter(cents => cents !== null), null),
-    seller: unique(parties.map(item => item.seller), ''),
+    ...(sellers.size > 1 && { sellerConflict: true }),
+    seller: sellers.size === 1 ? parties[0].seller : '',
     buyer: unique(parties.map(item => item.buyer), ''),
   };
 }

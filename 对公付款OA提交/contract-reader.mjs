@@ -137,6 +137,43 @@ function readSuppliers(boxes) {
   return suppliers;
 }
 
+function pageLines(boxes) {
+  const lines = [];
+  for (const box of boxes) {
+    if (!lines.length || !sameLine(lines.at(-1)[0], box)) lines.push([]);
+    lines.at(-1).push(box);
+  }
+  return lines.map(line => line.sort((a, b) => a.x - b.x));
+}
+
+// An account is only evidence for comparison with the bank table. Never
+// infer it from an unlabelled number, the buyer's details or OCR alternatives.
+function readBankAccount(pages) {
+  const accounts = new Set();
+  for (const boxes of pages) {
+    let sellerSection = false;
+    for (const line of pageLines(boxes)) {
+      const text = line.map(b => b.original ?? b.text).join('').replace(/\s+/gu, '')
+        .replace(/[！-～]+/gu, s => s.normalize('NFKC'));
+      const section = /^(?:乙方|供[应货]?方|卖方)(?:收款|银行|开户|账户)(?:信息|资料):?/u.exec(text);
+      if (section) sellerSection = true;
+      const field = text.slice(section?.[0].length ?? 0);
+      if (!field) continue;
+      const label = /^(?:(乙方|供[应货]?方|卖方):?)?(?:收款)?(?:银行|开户)?(?:[账帐]户?号|户号):?(.*)$/u.exec(field);
+      if (label && (label[1] || sellerSection)) {
+        if (!/^\d{8,32}$/u.test(label[2]) || !/[1-9]/u.test(label[2])) {
+          return { bankAccount: '', bankAccountIssue: '合同乙方收款账号不完整或无法辨认，请核对原件。' };
+        }
+        accounts.add(label[2]);
+      } else if (!/^(?:开户名|开户行|开户银行|户名|账户名称|银行名称|联行号|银行行号)/u.test(field)) {
+        sellerSection = false;
+      }
+    }
+  }
+  if (accounts.size > 1) return { bankAccount: '', bankAccountIssue: '合同乙方收款账号存在冲突，请核对原件。' };
+  return { bankAccount: [...accounts][0] ?? '', bankAccountIssue: '' };
+}
+
 function readMonths(boxes) {
   const months = [];
   for (const label of boxes.filter(b => /签(?:署|订|约)(?:日期|时间)/u.test(b.text))) {
@@ -153,12 +190,8 @@ function readMonths(boxes) {
 function paymentTerm(pages) {
   const terms = new Map();
   for (const boxes of pages) {
-    const lines = [];
-    for (const box of boxes) {
-      if (!lines.length || !sameLine(lines.at(-1)[0], box)) lines.push([]);
-      lines.at(-1).push(box);
-    }
-    const rows = lines.map(line => line.sort((a, b) => a.x - b.x).map(b => b.text).join(''));
+    const lines = pageLines(boxes);
+    const rows = lines.map(line => line.map(b => b.text).join(''));
     for (let i = 0; i < rows.length; i++) {
       let text = rows[i];
       if (lines[i].some(b => b.confidence != null) && /收到发票后\d+个?工作日内/u.test(text)) {
@@ -340,7 +373,7 @@ export function parseContractPages(pages) {
   }
   return { isContract, ...(suppliers.length === 1 ? { supplier: suppliers[0] } : {}),
     ...(suppliers.length > 1 ? { supplierConflict: true } : {}),
-    number, month, totalCents, rows, term: paymentTerm(normalized),
+    ...readBankAccount(isContract ? normalized : []), number, month, totalCents, rows, term: paymentTerm(normalized),
     prepayment: prepaymentFlag(normalized), warnings: unique(warnings) };
 }
 
