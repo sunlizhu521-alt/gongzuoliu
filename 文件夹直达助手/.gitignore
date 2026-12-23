@@ -1,0 +1,4 @@
+folders.json
+logs/
+*.app/
+.DS_Store
